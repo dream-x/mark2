@@ -963,3 +963,115 @@ fn broken_uitest_bootstrap_stops_the_bench_before_any_model_runs() {
     assert_eq!(fixture.log(), "", "mark2 не должен был запускаться");
     assert!(!fixture.out.exists(), "лишняя директория прогона");
 }
+
+#[test]
+fn resumes_matrix_after_sigkill_without_rerunning_saved_verdicts() {
+    use std::os::unix::process::ExitStatusExt;
+
+    use mark2_bench::results::Results;
+
+    let mut fixture = Fixture::new();
+    // Второй повтор даёт FAIL, третий будет прерван.
+    for (name, verify) in [
+        (
+            "T01-first",
+            "#!/bin/sh\ncase \"$MARK2_STDOUT\" in */2.stdout.txt) exit 1;; esac\n",
+        ),
+        ("T02-second", "#!/bin/sh\nexit 0\n"),
+    ] {
+        fixture.task(name, name, "[task]\ntimeout_seconds = 10\n", verify);
+    }
+    write_executable(
+        &fixture.mark2,
+        r#"#!/bin/sh
+set -eu
+echo run >> "$FAKE_MARK2_LOG"
+if [ -n "${INTERRUPT_BENCH:-}" ] && [ "$(wc -l < "$FAKE_MARK2_LOG")" -eq 3 ]; then
+    kill -KILL "$PPID"
+    exit 0
+fi
+echo answer
+"#,
+    );
+
+    let args = ["--models", "fake1", "--no-warmup", "--repeats", "3"];
+    let control_dir = fixture.root.path().join("control");
+    let out = std::mem::replace(&mut fixture.out, control_dir);
+    let control = fixture.bench(&args);
+    assert!(control.status.success(), "{control:?}");
+    let control_run = fixture.run_dir();
+    fixture.out = out;
+    let control_results: Results =
+        serde_json::from_slice(&std::fs::read(control_run.join("results.json")).unwrap()).unwrap();
+    let control_report = std::fs::read_to_string(control_run.join("report.md")).unwrap();
+    std::fs::write(&fixture.log, "").unwrap();
+
+    let interrupted = fixture
+        .command(
+            &[
+                "--mark2",
+                fixture.mark2.to_str().unwrap(),
+                "--tasks-dir",
+                fixture.tasks.to_str().unwrap(),
+                "--models-file",
+                fixture.models.to_str().unwrap(),
+                "--out",
+                fixture.out.to_str().unwrap(),
+            ],
+            &args,
+        )
+        .env("INTERRUPT_BENCH", "1")
+        .output()
+        .unwrap();
+    assert_eq!(interrupted.status.signal(), Some(9), "{interrupted:?}");
+    assert_eq!(fixture.log().lines().count(), 3);
+    let dir = fixture.run_dir();
+    let checkpoint: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("checkpoint.json")).unwrap()).unwrap();
+    let saved: Results = serde_json::from_value(checkpoint["results"].clone()).unwrap();
+    assert_eq!(saved.runs.len(), 2);
+    assert!(saved.runs[0].pass);
+    assert!(!saved.runs[1].pass);
+    assert!(!dir.join("results.json").exists());
+    let interrupted_log = dir.join("logs/fake1/T01/3.stdout.txt");
+    assert!(interrupted_log.is_file());
+
+    let resume = ["--resume", dir.to_str().unwrap()];
+    let wrong_matrix = fixture.bench(
+        &[
+            &["--models", "fake1", "--no-warmup", "--repeats", "2"],
+            resume.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(!wrong_matrix.status.success());
+    assert_eq!(fixture.log().lines().count(), 3);
+
+    let output = fixture.bench(&[args.as_slice(), resume.as_slice()].concat());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.log().lines().count(), 7);
+    let resumed: Results = serde_json::from_value(fixture.results()).unwrap();
+    assert_eq!(resumed.started_at, saved.started_at);
+    assert_eq!(&resumed.runs[..2], &saved.runs);
+    assert_ne!(
+        resumed.runs[2].stdout_path.as_deref(),
+        Some("logs/fake1/T01/3.stdout.txt")
+    );
+    let verdicts = |results: &Results| {
+        results
+            .runs
+            .iter()
+            .map(|run| (run.model.clone(), run.task.clone(), run.repeat, run.pass))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resumed.runs.len(), 6);
+    assert_eq!(verdicts(&resumed), verdicts(&control_results));
+    let report = fixture.report();
+    for summary in [&report, &control_report] {
+        assert!(summary.contains("Всего: 5/6 (83%)"), "{summary}");
+    }
+
+    let output = fixture.bench(&[args.as_slice(), resume.as_slice()].concat());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.log().lines().count(), 7);
+}
