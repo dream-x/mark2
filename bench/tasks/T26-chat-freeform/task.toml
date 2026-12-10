@@ -15,3 +15,6 @@ verify_timeout_seconds = 300
 # The model's python3 is the bench/uitest/.venv interpreter (aiohttp), the
 # same one verify runs server.py and test_chat.py with; see T17's task.toml.
 uitest_env = true
+# Feed the protocol verdict back after edits once the application files exist.
+post_edit_command = 'sh "$MARK2_BENCH_TASK_DIR/../T17-ws-chat/post-edit.sh"'
+post_edit_timeout_seconds = 60

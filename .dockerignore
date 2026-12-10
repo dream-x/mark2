@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!bench/
+!bench/tasks/
+!bench/tasks/**
+!prompts/
+!prompts/**
+!deploy/
+!deploy/mark2-entrypoint.sh

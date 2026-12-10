@@ -27,6 +27,8 @@ in via `dep.workspace = true`, no crate-local versions.
 - Build: `cargo build`
 - Run: `cargo run -q -p mark2-cli -- "задача"`; TUI: `cargo run -q -p mark2-cli` with no
   prompt in a terminal (or `--tui`)
+- Full verification: `scripts/check.sh` runs tests, lint, and offline CLI e2e.
+  `--live` also exercises the configured local model.
 - Pre-commit check:
   `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
 - Diff review by a local model (optional, needs ollama): `scripts/review.sh`
@@ -74,6 +76,6 @@ cargo test -p mark2-cli --test e2e_local -- --ignored
 ```
 
 Where they go comes from the environment: `MARK2_E2E_BASE_URL` (default
-`http://localhost:11434/v1`), `MARK2_E2E_MODEL` (default `qwen3.5:9b`),
+`http://127.0.0.1:8094/v1`), `MARK2_E2E_MODEL` (default `qwen3.8-flash-next-unsloth-ud-iq4_xs-v31`),
 `MARK2_E2E_TIMEOUT_SECS` (default 300). Observations from real runs —
 `docs/notes/e2e-findings-20260824.md`.

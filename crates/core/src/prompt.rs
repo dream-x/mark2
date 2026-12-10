@@ -19,6 +19,10 @@
 //! содержимое уходит отдельной секцией **в конец** промпта — после стабильной
 //! части, чтобы её префикс не менялся от проекта к проекту.
 //!
+//! Скиллы ([`crate::skills`]) — секция `## Skills` после проектных
+//! инструкций: однострочная конвенция и список `- имя: описание`, по имени.
+//! Тела в промпте нет — его отдаёт тул `skill`. Нет скиллов — нет секции.
+//!
 //! Память агента ([`crate::memory`]) — ещё одна секция, `## Memory`, самая
 //! последняя: её правит сама модель, так что меняется она чаще всего. Нет
 //! файла памяти (или он пуст) — нет и секции, промпт байт-в-байт тот же.
@@ -28,12 +32,33 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{search_boundary, upward_dirs};
 use crate::memory::Memory;
+use crate::skills::Skill;
 
 /// Имя файла проектных инструкций.
 pub const AGENTS_MD: &str = "AGENTS.md";
 
 /// Заголовок секции с проектными инструкциями.
 const PROJECT_SECTION: &str = "# Project instructions";
+
+/// Заголовок секции скиллов.
+pub const SKILLS_SECTION: &str = "## Skills";
+
+/// Конвенция секции скиллов — одна строка: что это и как загрузить.
+/// Формулировка — часть контроля: её читают слабые локалки. Живые прогоны
+/// 2026-11-13 (одна задача, ollama): у qwen3.5:9b мягкие «load it» /
+/// «first call» — 0 вызовов `skill` из 5, императив «MUST … before any other
+/// tool» — 1 из 2, он же после списка — 0 из 3 (поэтому строка перед ним);
+/// qwen3.8:27b с финальной формулировкой — 2 из 2.
+pub const SKILLS_CONVENTION: &str = "Skills hold project rules you cannot guess. If the task \
+                                     matches a skill below, you MUST call the `skill` tool with \
+                                     its name before any other tool.";
+
+/// Потолок секции скиллов в байтах (заголовок, конвенция и список); что
+/// не влезло — пометка с числом пропущенных.
+pub const SKILLS_SECTION_CAP_BYTES: usize = 2000;
+
+/// Сколько символов описания скилла попадает в промпт; длиннее — `...`.
+pub const SKILL_DESCRIPTION_MAX_CHARS: usize = 200;
 
 /// Заголовок секции памяти.
 pub const MEMORY_SECTION: &str = "## Memory";
@@ -51,13 +76,13 @@ pub fn base_prompt(cwd: &Path) -> String {
          - Use tools to inspect and change the project; never claim an edit no tool made.\n\
          - Read a file before editing it. `edit` needs its text verbatim; use `write` only for \
          new files or full rewrites.\n\
-         - Run builds, tests and git via `bash`, non-interactively.\n\
-         - Work in small steps: call a tool, check the result, decide the next. Stop once the \
+         - Use `bash` non-interactively.\n\
+         - Check each tool result before proceeding. Stop once the \
          task is done.\n\
          - On a tool error, fix the call or code and retry; don't ask the user to run what you \
          can.\n\
-         - Before reporting done, check the result as a user would: run the tests and the \
-         program; drive a web page in a headless browser if one is installed, not just its API.\n\
+         - Before reporting done, after code changes, run the tests and configured linter (report if missing). Exercise the \
+         program end-to-end; drive a web page in a headless browser if one is installed, not just its API.\n\
          - Answer briefly in plain sentences, in the user's language. No preamble, no \
          restating output they saw.",
         cwd = cwd.display(),
@@ -76,11 +101,73 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// [`system_prompt`] плюс секция памяти, если память есть. `None` — ровно
 /// [`system_prompt`], без единого лишнего байта.
 pub fn system_prompt_with_memory(cwd: &Path, memory: Option<&Memory>) -> String {
-    let prompt = system_prompt(cwd);
+    system_prompt_with_context(cwd, &[], memory)
+}
+
+/// Полный промпт агента: [`system_prompt`], затем секция скиллов (если они
+/// есть), затем память (если есть). Пустой список и `None` — ровно
+/// [`system_prompt`].
+pub fn system_prompt_with_context(cwd: &Path, skills: &[Skill], memory: Option<&Memory>) -> String {
+    let prompt = with_skills(&system_prompt(cwd), skills);
     match memory {
         Some(memory) => with_memory(&prompt, memory, cwd),
         None => prompt,
     }
+}
+
+/// Дописать секцию скиллов: заголовок, конвенция и `- имя: описание` в
+/// порядке списка (агент передаёт его отсортированным по имени). Описание
+/// длиннее [`SKILL_DESCRIPTION_MAX_CHARS`] укорачивается с `...`; секция
+/// длиннее [`SKILLS_SECTION_CAP_BYTES`] — хвост списка заменяется пометкой
+/// `[N more skills not listed]` (тул их всё равно знает). Пустой список —
+/// `base` как есть.
+pub fn with_skills(base: &str, skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return base.to_string();
+    }
+    let lines: Vec<String> = skills
+        .iter()
+        .map(|skill| {
+            format!(
+                "\n- {}: {}",
+                skill.name,
+                short_description(&skill.description)
+            )
+        })
+        .collect();
+    let marker = |left: usize| format!("\n[{left} more skills not listed]");
+    // Место под пометку держим, пока строка не последняя: иначе после неё
+    // пометка могла бы не влезть.
+    let reserve = marker(lines.len()).len();
+
+    let mut section = format!("{SKILLS_SECTION}\n\n{SKILLS_CONVENTION}\n");
+    let mut shown = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let last = index + 1 == lines.len();
+        let needed = section.len() + line.len() + if last { 0 } else { reserve };
+        if needed > SKILLS_SECTION_CAP_BYTES {
+            break;
+        }
+        section.push_str(line);
+        shown += 1;
+    }
+    if shown < lines.len() {
+        section.push_str(&marker(lines.len() - shown));
+    }
+    format!("{base}\n\n{section}")
+}
+
+/// Описание для списка: не длиннее [`SKILL_DESCRIPTION_MAX_CHARS`] символов,
+/// обрезанное — с `...` в пределах лимита.
+fn short_description(description: &str) -> String {
+    if description.chars().count() <= SKILL_DESCRIPTION_MAX_CHARS {
+        return description.to_string();
+    }
+    let kept: String = description
+        .chars()
+        .take(SKILL_DESCRIPTION_MAX_CHARS - 3)
+        .collect();
+    format!("{}...", kept.trim_end())
 }
 
 /// Дописать секцию памяти в конец промпта: заголовок, однострочная конвенция
@@ -196,7 +283,8 @@ mod tests {
             .unwrap_or_else(|| panic!("нет правила самопроверки: {prompt}"));
         for action in [
             "run the tests",
-            "the program",
+            "configured linter (report if missing)",
+            "program end-to-end",
             "headless browser",
             "not just its API",
         ] {
@@ -414,6 +502,134 @@ mod tests {
         assert!(prompt.ends_with(&marker), "{prompt}");
         assert!(memory.injected_bytes() <= MEMORY_CAP_BYTES);
         assert!(prompt.contains(&memory.content));
+    }
+
+    // ──────────────────────────── скиллы ────────────────────────────
+
+    fn skill(name: &str, description: &str) -> Skill {
+        Skill::new(name, description, format!("/s/{name}"), "body")
+    }
+
+    /// Нет скиллов — промпт байт-в-байт прежний, с памятью и без: ни
+    /// секции, ни слова о туле.
+    #[test]
+    fn no_skills_leave_the_prompt_byte_identical() {
+        use crate::memory::{MEMORY_FILE, load_memory};
+
+        let dir = tempdir();
+        std::fs::write(dir.path().join(AGENTS_MD), "правила").unwrap();
+        let before = system_prompt(dir.path());
+        let prompt = system_prompt_with_context(dir.path(), &[], None);
+        assert_eq!(prompt, before);
+        assert!(!prompt.contains(SKILLS_SECTION));
+        assert!(!prompt.contains("skill"), "ни слова о скиллах: {prompt}");
+        assert_eq!(with_skills("base", &[]), "base");
+
+        std::fs::write(dir.path().join(MEMORY_FILE), "- факт\n").unwrap();
+        let memory = load_memory(dir.path(), None);
+        assert_eq!(
+            system_prompt_with_context(dir.path(), &[], memory.as_ref()),
+            system_prompt_with_memory(dir.path(), memory.as_ref())
+        );
+    }
+
+    /// Секция скиллов — после проектных инструкций и до памяти; внутри —
+    /// заголовок, конвенция одной строкой и список по порядку.
+    #[test]
+    fn skills_go_after_project_instructions_and_before_memory() {
+        use crate::memory::{MEMORY_FILE, load_memory};
+
+        let dir = tempdir();
+        std::fs::write(dir.path().join(AGENTS_MD), "правила проекта").unwrap();
+        std::fs::write(dir.path().join(MEMORY_FILE), "- факт памяти\n").unwrap();
+        let memory = load_memory(dir.path(), None).unwrap();
+        let skills = [
+            skill("deploy", "Deploy to staging."),
+            skill("release-notes", "Write release notes and tag a release."),
+        ];
+
+        let prompt = system_prompt_with_context(dir.path(), &skills, Some(&memory));
+        let project = system_prompt(dir.path());
+        assert!(prompt.starts_with(&project), "{prompt}");
+        let rest = &prompt[project.len()..];
+        let expected_skills = "\n\n## Skills\n\n\
+             Skills hold project rules you cannot guess. If the task matches a skill below, you \
+             MUST call the `skill` tool with its name before any other tool.\n\n\
+             - deploy: Deploy to staging.\n\
+             - release-notes: Write release notes and tag a release.";
+        assert!(rest.starts_with(expected_skills), "{rest}");
+        assert!(
+            rest[expected_skills.len()..].starts_with(&format!("\n\n{MEMORY_SECTION}\n\n")),
+            "{rest}"
+        );
+        assert!(prompt.ends_with("- факт памяти"), "память — последняя");
+
+        // Байт-стабильно между сборками.
+        for _ in 0..4 {
+            assert_eq!(
+                system_prompt_with_context(dir.path(), &skills, Some(&memory)),
+                prompt
+            );
+        }
+    }
+
+    /// Конвенция — одна короткая строка: секция платится в каждом запросе.
+    #[test]
+    fn the_skills_convention_is_one_short_line() {
+        assert!(!SKILLS_CONVENTION.contains('\n'));
+        assert!(SKILLS_CONVENTION.contains("`skill`"));
+        assert!(
+            SKILLS_CONVENTION.len() <= 160,
+            "{}",
+            SKILLS_CONVENTION.len()
+        );
+    }
+
+    #[test]
+    fn a_long_skill_description_is_shortened_to_the_limit() {
+        let long = "x".repeat(SKILL_DESCRIPTION_MAX_CHARS + 50);
+        let prompt = with_skills("base", &[skill("long", &long)]);
+        let line = prompt.lines().last().unwrap();
+        let description = line.strip_prefix("- long: ").unwrap();
+        assert_eq!(description.chars().count(), SKILL_DESCRIPTION_MAX_CHARS);
+        assert!(description.ends_with("..."), "{description}");
+
+        // Ровно на лимите — целиком; считаются символы, а не байты.
+        let exact = "я".repeat(SKILL_DESCRIPTION_MAX_CHARS);
+        let prompt = with_skills("base", &[skill("exact", &exact)]);
+        assert!(prompt.ends_with(&format!("- exact: {exact}")), "{prompt}");
+    }
+
+    /// Секция не длиннее капа: хвост списка — пометкой с числом пропущенных.
+    #[test]
+    fn the_skills_section_is_capped_with_a_marker() {
+        let description = "d".repeat(SKILL_DESCRIPTION_MAX_CHARS);
+        let skills: Vec<Skill> = (0..30)
+            .map(|index| skill(&format!("skill-{index:02}"), &description))
+            .collect();
+        let prompt = with_skills("base", &skills);
+        let section = prompt.strip_prefix("base\n\n").unwrap();
+        assert!(section.starts_with(SKILLS_SECTION));
+        assert!(
+            section.len() <= SKILLS_SECTION_CAP_BYTES,
+            "секция {} байт",
+            section.len()
+        );
+        let listed = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        assert!(listed > 0 && listed < 30, "{listed}");
+        assert!(
+            section.ends_with(&format!("\n[{} more skills not listed]", 30 - listed)),
+            "{section}"
+        );
+        // Показаны первые по порядку.
+        assert!(section.contains("- skill-00: "));
+
+        // Влезает целиком — пометки нет.
+        let few = with_skills("base", &skills[..3]);
+        assert!(!few.contains("not listed"), "{few}");
     }
 
     /// Директория с именем `AGENTS.md` не должна прерывать поиск.

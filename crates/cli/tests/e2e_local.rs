@@ -1,7 +1,7 @@
 //! E2E против живого локального сервера моделей.
 //!
 //! Тесты помечены `#[ignore]`: они требуют поднятого OpenAI-совместимого
-//! сервера (ollama / llama-server / LM Studio) с моделью, умеющей tool calls.
+//! сервера (Strata / llama-server / LM Studio) с моделью, умеющей tool calls.
 //! Запуск:
 //!
 //! ```text
@@ -10,8 +10,8 @@
 //!
 //! Куда ходить и какой моделью — из окружения:
 //!
-//! - `MARK2_E2E_BASE_URL` (по умолчанию `http://localhost:11434/v1`)
-//! - `MARK2_E2E_MODEL` (по умолчанию `qwen3.5:9b`)
+//! - `MARK2_E2E_BASE_URL` (по умолчанию `http://127.0.0.1:8094/v1`)
+//! - `MARK2_E2E_MODEL` (по умолчанию `qwen3.8-flash-next-unsloth-ud-iq4_xs-v31`)
 //! - `MARK2_E2E_TIMEOUT_SECS` (по умолчанию 300 — первая загрузка модели в
 //!   память бывает долгой)
 //!
@@ -24,9 +24,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Дефолты подобраны под ollama: самый частый локальный сервер.
-const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
-const DEFAULT_MODEL: &str = "qwen3.5:9b";
+/// Дефолты совпадают с локальным стендом Strata.
+const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8094/v1";
+const DEFAULT_MODEL: &str = "qwen3.8-flash-next-unsloth-ud-iq4_xs-v31";
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
 fn env_or(name: &str, default: &str) -> String {

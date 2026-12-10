@@ -29,6 +29,7 @@ if [ -n "$FAKE_MARK2_LOG" ]; then
         echo "home: $HOME"
         # Конфиг ранера — там, где настоящий mark2 читает доверенный слой.
         echo "config: $(tr '\n' ' ' < "$HOME/.config/mark2/config.toml" 2>/dev/null)"
+        echo "task dir: ${MARK2_BENCH_TASK_DIR:-none}"
         echo "project config: $( [ -e .mark2.toml ] && echo present || echo none )"
         echo "path: $PATH"
         echo "python3: $(command -v python3 || echo none)"
@@ -657,6 +658,10 @@ fn task_post_edit_check_reaches_mark2_and_the_override_switches_it_off() {
     assert_eq!(tasks[0]["post_edit_command"], serde_json::Value::Null);
     assert_eq!(tasks[1]["post_edit_command"], "python3 -B test.py");
     assert_eq!(tasks[1]["post_edit_timeout_seconds"], 20);
+    assert_eq!(
+        logged(runs[1], "task dir"),
+        tasks[1]["dir"].as_str().unwrap()
+    );
 
     // Абляция: та же матрица с выключенным сенсором.
     std::fs::remove_dir_all(&fixture.out).unwrap();

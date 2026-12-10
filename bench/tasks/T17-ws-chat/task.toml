@@ -14,3 +14,6 @@ verify_timeout_seconds = 300
 # the rest of the venv's bin/ stay out of the model's reach. Without it the
 # model's python3 is a bare pyenv and it burns the run on `pip install`.
 uitest_env = true
+# Feed the protocol verdict back after edits once the application files exist.
+post_edit_command = 'sh "$MARK2_BENCH_TASK_DIR/../T17-ws-chat/post-edit.sh"'
+post_edit_timeout_seconds = 60

@@ -36,8 +36,8 @@ def history_entries(frame, who):
     for entry in messages:
         if not isinstance(entry, dict) or entry.get("type") != "message":
             raise Failure(
-                f"{who}: history may hold only `message` objects (system notices "
-                f"are not part of it), found {show(entry)}"
+                f"{who}: history.messages entries must have type: \"message\" "
+                f"(exclude system notices), found {show(entry)}"
             )
         check_ts(entry, who)
     return [(entry.get("nick"), entry.get("text")) for entry in messages]
@@ -61,7 +61,7 @@ async def say(sender, text, receivers):
 
 
 async def body():
-    with Server() as server:
+    with Server(own_process_group="--post-edit" not in sys.argv[1:]) as server:
         async with ClientSession() as session:
             alice, history = await join(session, server, "alice")
             if history_entries(history, "alice") != []:

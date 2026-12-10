@@ -194,6 +194,7 @@ impl Runner {
             WARMUP_PROMPT,
             TaskPolicy::default(),
             None,
+            None,
             sandbox.cwd(),
             sandbox.home(),
             &stdout,
@@ -296,6 +297,7 @@ impl Runner {
                 &task.prompt,
                 task.policy,
                 path_env.as_deref(),
+                Some(&task.dir),
                 sandbox.cwd(),
                 sandbox.home(),
                 &stdout_path,
@@ -362,6 +364,7 @@ impl Runner {
         prompt: &str,
         policy: TaskPolicy,
         path_env: Option<&OsStr>,
+        task_dir: Option<&Path>,
         cwd: &Path,
         home: &Path,
         stdout_path: &Path,
@@ -386,6 +389,12 @@ impl Runner {
             .kill_on_drop(true);
         if let Some(path) = path_env {
             command.env("PATH", path);
+        }
+        // A task-side sensor runs from the sandbox but its verifier lives in the task tree.
+        if let Some(dir) = task_dir {
+            command.env("MARK2_BENCH_TASK_DIR", crate::resolve_path(dir));
+        } else {
+            command.env_remove("MARK2_BENCH_TASK_DIR");
         }
 
         let started = Instant::now();
@@ -1553,6 +1562,11 @@ mod tests {
         assert_eq!(
             parse_agent_override("loop_detection = 0").unwrap(),
             "loop_detection = 0"
+        );
+        // Абляция скиллов: без них — ни секции промпта, ни тула `skill`.
+        assert_eq!(
+            parse_agent_override("skills = false").unwrap(),
+            "skills = false"
         );
 
         for (raw, expected) in [

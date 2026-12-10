@@ -1,9 +1,11 @@
 //! Тул `read`: чтение текстового файла с постраничным доступом.
 //!
-//! Два капа, оба ради контекста модели, а не ради безопасности:
+//! Три капа, все ради контекста модели, а не ради безопасности:
 //! [`MAX_FILE_BYTES`] ограничивает, сколько файла вообще берём в память, а
-//! [`MAX_OUTPUT_BYTES`] — сколько уходит в промпт. Обрезка всегда помечается
-//! маркером: молча укоротить файл хуже, чем сказать модели «дальше есть ещё».
+//! [`MAX_OUTPUT_LINES`] и [`MAX_OUTPUT_BYTES`] — сколько уходит в промпт за
+//! один вызов (что наступит раньше). Обрезка всегда помечается маркером с
+//! общим числом строк и `offset` продолжения: молча укоротить файл хуже, чем
+//! сказать модели «дальше есть ещё».
 //!
 //! Строки режутся по `\n` с сохранением разделителей (`split_inclusive`), чтобы
 //! содержимое возвращалось байт-в-байт: `edit` ищет в файле точное вхождение,
@@ -27,8 +29,13 @@ use super::{Tool, ToolCtx, ToolOutput, input_schema_for};
 
 /// Сколько байт файла максимум читаем в память.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// Сколько байт максимум отдаём модели.
-pub const MAX_OUTPUT_BYTES: usize = 100_000;
+/// Сколько байт максимум отдаём модели за один вызов. 50 КиБ ≈ 12–13 тысяч
+/// токенов: прежние 100 000 байт одним чтением съедали окно локалки в 32k
+/// почти целиком.
+pub const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+/// Сколько строк максимум отдаём модели за один вызов — и столько же по
+/// умолчанию, без `limit`; больший `limit` зажимается.
+pub const MAX_OUTPUT_LINES: u64 = 2000;
 
 /// Аргументы тула `read`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -38,7 +45,7 @@ pub struct ReadInput {
     /// 1-based line number to start from. Defaults to the first line.
     #[serde(default)]
     pub offset: Option<u64>,
-    /// Maximum number of lines to return. Defaults to the whole file.
+    /// Maximum number of lines to return. Defaults to 2000.
     #[serde(default)]
     pub limit: Option<u64>,
 }
@@ -62,8 +69,8 @@ impl Tool for ReadTool {
 
     fn description(&self) -> &str {
         "Read a text file and return its contents verbatim. \
-         Use `offset` and `limit` to page through large files; \
-         output is capped at 100000 bytes and truncation is marked."
+         Use `offset` and `limit` to page through large files: \
+         at most 2000 lines or 51200 bytes, truncation is marked."
     }
 
     fn input_schema(&self) -> Value {
@@ -130,7 +137,10 @@ impl Tool for ReadTool {
         }
 
         let start = input.offset.unwrap_or(1).max(1);
-        let limit = input.limit.unwrap_or(u64::MAX).max(1);
+        let limit = input
+            .limit
+            .unwrap_or(MAX_OUTPUT_LINES)
+            .clamp(1, MAX_OUTPUT_LINES);
 
         let mut output = String::new();
         let mut line_number: u64 = 0;
@@ -145,9 +155,13 @@ impl Tool for ReadTool {
             if line_number < start {
                 continue;
             }
+            // Упёрлись в кап — дальше только считаем строки для маркера.
+            if more_lines {
+                continue;
+            }
             if taken >= limit {
                 more_lines = true;
-                break;
+                continue;
             }
             if output.len() + line.len() > MAX_OUTPUT_BYTES {
                 clipped_bytes = true;
@@ -159,7 +173,7 @@ impl Tool for ReadTool {
                     first_line = line_number;
                     last_line = line_number;
                 }
-                break;
+                continue;
             }
             if first_line == 0 {
                 first_line = line_number;
@@ -181,7 +195,7 @@ impl Tool for ReadTool {
         }
         if more_lines {
             markers.push(format!(
-                "[showing lines {first_line}-{last_line}; read on with offset={}]",
+                "[showing lines {first_line}-{last_line} of {line_number}; read on with offset={}]",
                 last_line + 1
             ));
         }
@@ -419,7 +433,7 @@ mod tests {
         assert!(out.content.starts_with("line3\nline4\n"), "{}", out.content);
         assert!(
             out.content
-                .contains("[showing lines 3-4; read on with offset=5]"),
+                .contains("[showing lines 3-4 of 10; read on with offset=5]"),
             "{}",
             out.content
         );
@@ -450,7 +464,9 @@ mod tests {
     #[tokio::test]
     async fn large_file_is_truncated_with_a_marker() {
         let dir = TempDir::new().unwrap();
-        let body: String = std::iter::repeat_n("0123456789012345678\n", 20_000).collect();
+        // Строки по 100 байт: байтовый кап наступает раньше строчного.
+        let line = format!("{}\n", "0123456789".repeat(10).split_at(99).0);
+        let body: String = std::iter::repeat_n(line.as_str(), 1_500).collect();
         assert!(body.len() > MAX_OUTPUT_BYTES);
         std::fs::write(dir.path().join("big.txt"), &body).unwrap();
 
@@ -466,7 +482,82 @@ mod tests {
             out.content.contains("read on with offset="),
             "no offset hint"
         );
+        assert!(
+            out.content
+                .contains("[showing lines 1-512 of 1500; read on with offset=513]"),
+            "tail: {}",
+            &out.content[out.content.len() - 200..]
+        );
         assert!(out.content.len() < MAX_OUTPUT_BYTES + 300);
+    }
+
+    /// Без `limit` уходит не весь файл, а [`MAX_OUTPUT_LINES`] строк; маркер
+    /// называет общее число строк и `offset` продолжения, и по нему файл
+    /// дочитывается до конца без потерь и повторов.
+    #[tokio::test]
+    async fn a_long_file_is_paged_by_the_line_cap() {
+        let dir = TempDir::new().unwrap();
+        let body: String = (1..=4500).map(|i| format!("{i}\n")).collect();
+        assert!(body.len() < MAX_OUTPUT_BYTES);
+        std::fs::write(dir.path().join("long.txt"), &body).unwrap();
+
+        let mut pages = String::new();
+        let mut offset = 1;
+        for expected_marker in [
+            Some("[showing lines 1-2000 of 4500; read on with offset=2001]"),
+            Some("[showing lines 2001-4000 of 4500; read on with offset=4001]"),
+            None,
+        ] {
+            let out = run(&dir, json!({"path": "long.txt", "offset": offset})).await;
+            assert!(!out.is_error, "{}", out.content);
+            assert!(!out.content.contains("[output truncated"), "байтовый кап");
+            match expected_marker {
+                Some(marker) => {
+                    let page = out
+                        .content
+                        .strip_suffix(marker)
+                        .unwrap_or_else(|| panic!("{}", &out.content[out.content.len() - 100..]));
+                    pages.push_str(page);
+                    offset += MAX_OUTPUT_LINES;
+                }
+                None => pages.push_str(&out.content),
+            }
+        }
+        assert_eq!(pages, body);
+    }
+
+    /// `limit` больше капа зажимается до него — модель не обходит кап
+    /// аргументом.
+    #[tokio::test]
+    async fn a_limit_above_the_line_cap_is_clamped() {
+        let dir = TempDir::new().unwrap();
+        let body: String = (1..=2500).map(|i| format!("{i}\n")).collect();
+        std::fs::write(dir.path().join("long.txt"), body).unwrap();
+
+        let out = run(&dir, json!({"path": "long.txt", "limit": 100000})).await;
+        assert!(
+            out.content
+                .ends_with("2000\n[showing lines 1-2000 of 2500; read on with offset=2001]"),
+            "{}",
+            &out.content[out.content.len() - 100..]
+        );
+    }
+
+    /// Файл в пределах обоих капов возвращается целиком и без маркеров —
+    /// размером с `handlers.py` из T09 (1457 строк, 51152 байта): задача
+    /// бенча, где модель читает большой файл одним вызовом.
+    #[tokio::test]
+    async fn a_file_within_both_caps_comes_back_whole() {
+        let dir = TempDir::new().unwrap();
+        let mut body: String =
+            std::iter::repeat_n("0123456789012345678901234567890123\n", 1456).collect();
+        body.push_str(&"x".repeat(51152 - body.len() - 1));
+        body.push('\n');
+        assert_eq!((body.lines().count(), body.len()), (1457, 51152));
+        std::fs::write(dir.path().join("handlers.py"), &body).unwrap();
+
+        let out = run(&dir, json!({"path": "handlers.py"})).await;
+        assert_eq!(out.content, body);
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@
 | `qwen27` | qwen3.8:27b | **white.local:11434** | основной кандидат |
 | `oss120` | gpt-oss:120b-cloud | localhost:11434 → Ollama Cloud | верхняя планка |
 
-Резерв: qwen-coder-next-64k:latest (79.7B, медленный — гонять точечно). Позже: frontier-API через OpenRouter как reference ceiling (тот же провайдер-код).
+Таблица — исходная матрица августа 2026; актуальный список — `bench/models.toml`. `gpt-oss:20b`, `gpt-oss:120b-cloud` и резервный `qwen-coder-next-64k` удалены с машины 2026-11-15. Позже: frontier-API через OpenRouter как reference ceiling (тот же провайдер-код).
 
 Вторая ось (фаза 2): `edit_strategy` search_replace ↔ whole_file, `cache_prompt` on/off, вариации промпта. Оси не перемножаем вслепую: базовая сетка = модели × дефолтные настройки; настройки сравниваем на 1–2 моделях.
 

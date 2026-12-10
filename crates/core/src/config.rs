@@ -28,9 +28,11 @@
 //! `post_edit_command` (команда без подтверждения) и `memory_file` вне своей
 //! директории (чужой файл ушёл бы в промпт). Политику он может только
 //! ужесточить: более мягкая, чем у пользователя, молча не применяется
-//! ([`Config::merge_project`]). Сам файл ищется от cwd вверх, но не выше
-//! `$HOME`, а вне `$HOME` — только в cwd ([`upward_dirs`]): подброшенный
-//! `/tmp/.mark2.toml` не достаётся каждому запуску в `/tmp/*`.
+//! ([`Config::merge_project`]); скиллы — только выключить: `skills = true`
+//! поверх выключенных так же молча не применяется. Сам файл ищется от cwd
+//! вверх, но не выше `$HOME`, а вне `$HOME` — только в cwd
+//! ([`upward_dirs`]): подброшенный `/tmp/.mark2.toml` не достаётся каждому
+//! запуску в `/tmp/*`.
 //!
 //! Два свойства формата зафиксированы намеренно:
 //!
@@ -249,9 +251,20 @@ pub struct AgentSettings {
     /// [`crate::post_edit::MAX_TIMEOUT_SECONDS`] — зажимается).
     #[serde(default, deserialize_with = "de_positive_seconds")]
     pub post_edit_timeout_seconds: Option<u64>,
+    /// Скиллы ([`crate::skills`]): искать ли `.mark2/skills/` проекта и
+    /// `~/.config/mark2/skills/`. По умолчанию да; `false` — ни секции
+    /// промпта, ни тула `skill` (абляция бенча). Проектный слой может только
+    /// выключить: его `true` поверх `false` младших слоёв не применяется
+    /// ([`Config::merge_project`]). Итог слоёв — [`AgentSettings::skills_enabled`].
+    pub skills: Option<bool>,
 }
 
 impl AgentSettings {
+    /// Включены ли скиллы после слияния слоёв: ключа нет — включены.
+    pub fn skills_enabled(&self) -> bool {
+        self.skills.unwrap_or(true)
+    }
+
     /// Post-edit сенсор после слияния слоёв: `None` — выключен (ключа нет или
     /// команда пустая), иначе команда с таймаутом (дефолт подставлен).
     pub fn post_edit_check(&self) -> Option<PostEditCheck> {
@@ -344,6 +357,7 @@ impl Config {
                     .agent
                     .post_edit_timeout_seconds
                     .or(agent.post_edit_timeout_seconds),
+                skills: other.agent.skills.or(agent.skills),
             },
             web: WebConfig {
                 search_base_url: other.web.search_base_url.or(web.search_base_url),
@@ -360,6 +374,11 @@ impl Config {
     /// `read_only`. `yolo` из проекта отбивает ещё
     /// [`Config::validate_as_project`]; здесь — вторая линия на случай, если
     /// слой собран в обход валидации.
+    ///
+    /// Так же со скиллами: проект может их выключить (`skills = false`), но
+    /// его `skills = true` поверх выключенных младшим слоем молча не
+    /// применяется — подложенный файл не включает то, что пользователь
+    /// выключил. Ошибкой это не считается: `true` — и так дефолт.
     #[must_use]
     pub fn merge_project(self, mut project: Config) -> Config {
         let current = self.agent.policy.unwrap_or_default();
@@ -372,6 +391,10 @@ impl Config {
                 "проектная policy мягче текущей — не применяется"
             );
             project.agent.policy = None;
+        }
+        if project.agent.skills == Some(true) && !self.agent.skills_enabled() {
+            tracing::debug!("проектный skills = true поверх выключенных — не применяется");
+            project.agent.skills = None;
         }
         self.merge(project)
     }
@@ -1334,6 +1357,7 @@ context_limit = 8192
             post_edit_command = "  "
             post_edit_timeout_seconds = 10
             memory_file = "notes/../memory.md"
+            skills = false
 
             [models."m"]
             edit_strategy = "whole_file"
@@ -1395,6 +1419,70 @@ context_limit = 8192
             files.merge(with_policy(Some(Yolo))).agent.policy,
             Some(Yolo)
         );
+    }
+
+    /// `[agent] skills`: ключа нет ни в одном слое — скиллы включены;
+    /// между доверенными слоями (пользователь, флаги) старший перекрывает
+    /// младший в обе стороны.
+    #[test]
+    fn skills_switch_merges_across_trusted_layers() {
+        assert_eq!(Config::default().agent.skills, None);
+        assert!(Config::default().agent.skills_enabled());
+        assert!(layer("[agent]\n").agent.skills_enabled());
+
+        let off = layer("[agent]\nskills = false\n");
+        let on = layer("[agent]\nskills = true\n");
+        assert_eq!(off.agent.skills, Some(false));
+        assert!(!off.agent.skills_enabled());
+        assert!(on.agent.skills_enabled());
+
+        assert!(!on.clone().merge(off.clone()).agent.skills_enabled());
+        assert!(off.clone().merge(on.clone()).agent.skills_enabled());
+        assert!(!off.clone().merge(layer("")).agent.skills_enabled());
+
+        let error = Config::parse("[agent]\nskills = \"no\"\n", "cfg.toml").unwrap_err();
+        assert!(error.chain().contains("cfg.toml"), "{}", error.chain());
+    }
+
+    /// Проект скиллы только выключает: его `true` поверх `false`
+    /// пользователя молча не применяется (и не ошибка — `true` и так дефолт),
+    /// его `false` — применяется. Флаги старше проекта — как раньше.
+    #[test]
+    fn project_skills_switch_only_turns_them_off() {
+        let path = Path::new("/repo/.mark2.toml");
+        let with_skills = |value: Option<bool>| match value {
+            Some(value) => layer(&format!("[agent]\nskills = {value}\n")),
+            None => layer(""),
+        };
+        // (пользователь, проект) → итог.
+        for (user, project, expected) in [
+            (None, Some(false), false),
+            (None, Some(true), true),
+            (Some(true), Some(false), false),
+            (Some(true), Some(true), true),
+            (Some(false), Some(true), false),
+            (Some(false), Some(false), false),
+            (Some(false), None, false),
+            (None, None, true),
+        ] {
+            let project_layer = with_skills(project);
+            project_layer.validate_as_project(path).unwrap();
+            let merged = with_skills(user).merge_project(project_layer);
+            assert_eq!(
+                merged.agent.skills_enabled(),
+                expected,
+                "{user:?} + {project:?}"
+            );
+        }
+
+        // На диске — тот же итог через `load_layers`.
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let project = dir.path().join(PROJECT_CONFIG_FILE);
+        std::fs::write(&user, "[agent]\nskills = false\n").unwrap();
+        std::fs::write(&project, "[agent]\nskills = true\n").unwrap();
+        let merged = Config::load_layers(Some(&user), Some(&project)).unwrap();
+        assert!(!merged.agent.skills_enabled());
     }
 
     /// Загрузка слоёв: подложенный проектный файл — ошибка запуска с его

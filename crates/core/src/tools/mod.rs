@@ -32,6 +32,10 @@
 //! недоверенных данных; `web_fetch` есть всегда, если его не убрали
 //! ([`ToolRegistry::without_web_fetch`], `[web] fetch = false`), `web_search`
 //! — только при заданном бэкенде SearXNG ([`ToolRegistry::with_web_search`]).
+//!
+//! [`SkillTool`] (`skill`) — тело скилла по имени ([`crate::skills`]); его
+//! регистрирует сам агент и только при найденных скиллах
+//! ([`ToolRegistry::with_skills`]), всегда последним.
 
 pub mod bash;
 mod coerce;
@@ -40,6 +44,7 @@ pub mod edit;
 pub mod grep;
 mod html;
 pub mod read;
+pub mod skill;
 pub mod web;
 pub mod web_fetch;
 pub mod web_search;
@@ -59,6 +64,7 @@ pub use bash::BashTool;
 pub use edit::{EditStrategy, EditTool, UnknownEditStrategy};
 pub use grep::GrepTool;
 pub use read::ReadTool;
+pub use skill::{SKILL_TOOL, SkillTool};
 pub use web_fetch::WebFetchTool;
 pub use web_search::{InvalidSearchUrl, WebSearchTool};
 pub use write::WriteTool;
@@ -260,6 +266,24 @@ impl ToolRegistry {
             self.register(Box::new(WebSearchTool::new(base_url)?));
         }
         Ok(self)
+    }
+
+    /// Добавить `skill` над найденными скиллами ([`crate::skills`]). Пустой
+    /// список — тул не регистрируется вовсе: без скиллов список тулов
+    /// байт-в-байт прежний. Тул с таким именем уже есть — второй не
+    /// добавляется. Зовёт [`crate::Agent::new`] — тем же списком, из которого
+    /// собрана секция промпта.
+    #[must_use]
+    pub fn with_skills(mut self, skills: &[crate::skills::Skill]) -> Self {
+        if skills.is_empty() {
+            return self;
+        }
+        if self.get(SKILL_TOOL).is_some() {
+            tracing::debug!("тул `skill` уже зарегистрирован, второй не добавляется");
+            return self;
+        }
+        self.register(Box::new(SkillTool::new(skills.to_vec())));
+        self
     }
 
     /// Зарегистрировать тул. Схема компилируется здесь один раз — на горячем
@@ -575,6 +599,102 @@ mod tests {
         );
         // Повторное удаление ничего не ломает.
         assert_eq!(without.without_web_fetch().len(), 5);
+    }
+
+    /// `skill` есть только при найденных скиллах и всегда последним;
+    /// префикс определений остальных тулов не меняется. Повторный вызов не
+    /// дублирует тул.
+    #[test]
+    fn skill_is_registered_only_with_skills_and_goes_last() {
+        use crate::skills::Skill;
+
+        let without = registry().with_skills(&[]);
+        assert_eq!(
+            without.names(),
+            ["bash", "edit", "grep", "read", "write", "web_fetch"]
+        );
+        assert!(without.get(SKILL_TOOL).is_none());
+
+        let skills = [Skill::new("deploy", "Deploy.", "/s/deploy", "body")];
+        let with = registry()
+            .with_web_search(Some("http://localhost:8888"))
+            .unwrap()
+            .with_skills(&skills)
+            .with_skills(&skills);
+        assert_eq!(
+            with.names(),
+            [
+                "bash",
+                "edit",
+                "grep",
+                "read",
+                "write",
+                "web_fetch",
+                "web_search",
+                "skill"
+            ]
+        );
+        let full = serde_json::to_value(registry().defs()).unwrap();
+        let prefix = serde_json::to_value(registry().with_skills(&skills).defs()).unwrap();
+        assert_eq!(
+            prefix.as_array().unwrap()[..6],
+            full.as_array().unwrap()[..]
+        );
+    }
+
+    /// Определение `skill` уходит в каждый запрос, пока скиллы есть, —
+    /// держим его коротким: имя, описание и схема вместе ≤ 300 символов
+    /// плюс имена скиллов в описании (не больше их капа).
+    #[test]
+    fn the_skill_tool_definition_is_short() {
+        use crate::skills::Skill;
+
+        let size = |skills: &[Skill]| {
+            let registry = ToolRegistry::new().with_skills(skills);
+            let def = &registry.defs()[0];
+            def.name.len() + def.description.len() + def.input_schema.to_string().len()
+        };
+        let one = size(&[Skill::new("d", "D.", "/s/d", "b")]);
+        assert!(one <= 300, "определение `skill` — {one} символов");
+
+        let many: Vec<Skill> = (0..50)
+            .map(|index| Skill::new(format!("{index:0>64}"), "D.", "/s", "b"))
+            .collect();
+        let most = size(&many);
+        assert!(
+            most <= 300 + skill::DESCRIPTION_NAMES_CAP_BYTES + 5,
+            "определение `skill` со многими скиллами — {most} символов"
+        );
+    }
+
+    /// Через реестр: валидация схемой, затем тело скилла.
+    #[tokio::test]
+    async fn skill_runs_through_the_registry() {
+        let skills = [crate::skills::Skill::new(
+            "deploy",
+            "Deploy.",
+            "/s/deploy",
+            "Run ./deploy.sh.",
+        )];
+        let registry = registry().with_skills(&skills);
+        let out = registry
+            .execute(SKILL_TOOL, json!({"name": "deploy"}), &ctx())
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.ends_with("\n\nRun ./deploy.sh."),
+            "{}",
+            out.content
+        );
+
+        let out = registry.execute(SKILL_TOOL, json!({}), &ctx()).await;
+        assert!(out.is_error);
+        assert!(
+            out.content
+                .starts_with("Invalid arguments for tool `skill`:"),
+            "{}",
+            out.content
+        );
     }
 
     /// Убранный тул — обычная ошибка «неизвестный тул», не паника.

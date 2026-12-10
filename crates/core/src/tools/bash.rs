@@ -10,7 +10,9 @@
 //!   целиком — иначе `cmd &`-потомки переживают смерть шелла и держат пайп.
 //! * **Вывод копится с капом.** Труба всё равно дренируется до конца (иначе
 //!   процесс заблокируется на записи), но в буфер попадают только первые
-//!   [`MAX_OUTPUT_BYTES`] байт.
+//!   [`MAX_OUTPUT_BYTES`] байт. Не влезло — полный вывод уходит в файл
+//!   ([`SpillDir`]), и маркер обрезки называет его путь: модель достаёт
+//!   нужное `tail`/`grep` по файлу, а не перезапуском команды.
 //! * **Секреты окружения детям не достаются.** Шелл наследует окружение
 //!   харнесса без переменных, чьи имена похожи на ключи и токены
 //!   ([`SECRET_ENV_PATTERNS`], [`scrub_env`]): иначе `env` или `printenv` в
@@ -25,16 +27,18 @@
 //! вывода ([`OutputCap::head_and_tail`]).
 
 use std::ffi::OsStr;
-
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +50,9 @@ pub const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 pub const MAX_TIMEOUT_SECONDS: u64 = 600;
 /// Сколько байт вывода уходит модели.
 pub const MAX_OUTPUT_BYTES: usize = 30_000;
+/// Сколько байт полного вывода максимум пишется в файл ([`SpillDir`]):
+/// `yes` под таймаутом в 600 с не должен забить диск.
+pub const MAX_SPILL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Маркер обрезки вывода.
 const TRUNCATION_MARKER: &str = "[output truncated]";
@@ -70,7 +77,7 @@ const TRUNCATION_MARKER: &str = "[output truncated]";
 /// всё подряд с `KEY` в имени (`KEYCHAIN_*`, `PGP_KEY_ID` — не секреты).
 /// Ключ провайдера под нестандартным именем (`api_key_env = "MY_LLM"`) сюда
 /// не попадает — называй его по конвенции `*_API_KEY`.
-pub(crate) const SECRET_ENV_PATTERNS: [&str; 10] = [
+pub(crate) const SECRET_ENV_PATTERNS: [&str; 12] = [
     "*_API_KEY",
     "*_SECRET",
     "*_TOKEN",
@@ -81,6 +88,8 @@ pub(crate) const SECRET_ENV_PATTERNS: [&str; 10] = [
     "AWS_SECRET*",
     "GH_TOKEN*",
     "GITHUB_TOKEN*",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
 ];
 
 /// Похоже ли имя переменной окружения на секрет ([`SECRET_ENV_PATTERNS`]).
@@ -133,13 +142,84 @@ pub struct BashInput {
 }
 
 /// Тул выполнения shell-команд.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BashTool;
+///
+/// Владеет директорией полных выводов ([`SpillDir`]): она создаётся при
+/// первой обрезке и удаляется, когда тул (с реестром агента) дропается.
+#[derive(Debug, Clone, Default)]
+pub struct BashTool {
+    spill: Arc<SpillDir>,
+}
 
 impl BashTool {
     /// Новый тул.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+}
+
+/// Директория, куда `bash` складывает полный вывод команд, не влезший в
+/// [`MAX_OUTPUT_BYTES`].
+///
+/// Лежит во временной директории системы, а не в cwd: файл в проекте попал бы
+/// в `git status` и в проверки задач. До него дотягивается `bash` (`tail`,
+/// `grep`, `sed -n`) — `read` и `grep` заперты в cwd, о чём маркер обрезки и
+/// говорит. Директория — `0700`, файлы — `0600`: в выводе команд бывает то,
+/// что соседям по машине видеть незачем. Создаётся лениво, при первой
+/// обрезке; удаляется в `Drop`. Процесс, убитый сигналом, оставит её
+/// системной чистке временных файлов.
+#[derive(Debug, Default)]
+pub(crate) struct SpillDir {
+    dir: OnceLock<Option<PathBuf>>,
+    next: AtomicU64,
+}
+
+impl SpillDir {
+    /// Новый файл под вывод очередной команды. `None` — директорию или файл
+    /// создать не вышло: тогда вывод просто обрезается, как раньше.
+    fn create(&self) -> Option<(PathBuf, std::fs::File)> {
+        let dir = self
+            .dir
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!(
+                    "mark2-bash-{}-{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => Some(dir),
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %dir.display(),
+                            %error,
+                            "не удалось создать директорию полных выводов bash"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()?;
+        let number = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = dir.join(format!("output-{number}.log"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => Some((path, file)),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "не удалось создать файл вывода bash");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for SpillDir {
+    fn drop(&mut self) {
+        if let Some(Some(dir)) = self.dir.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -196,6 +276,7 @@ impl Tool for BashTool {
             timeout,
             &ctx.cancel,
             OutputCap::head(MAX_OUTPUT_BYTES),
+            Some(&self.spill),
         )
         .await
         {
@@ -299,12 +380,16 @@ impl OutputCap {
 ///
 /// `Err` — процесс не стартовал (текст для модели); всё остальное, включая
 /// таймаут и отмену, — [`ShellRun`] с тем выводом, что успел накопиться.
+///
+/// `spill` — куда писать полный вывод, если он не влез в `cap`; `None` —
+/// лишнее просто отбрасывается (так работает post-edit сенсор).
 pub(crate) async fn run_shell(
     command: &str,
     cwd: &Path,
     timeout: Duration,
     cancel: &CancellationToken,
     cap: OutputCap,
+    spill: Option<&SpillDir>,
 ) -> Result<ShellRun, String> {
     let mut shell = Command::new("/bin/sh");
     shell
@@ -333,7 +418,7 @@ pub(crate) async fn run_shell(
 
     let outcome = {
         let run = async {
-            drain_capped(&mut stdout, &mut captured, cap).await;
+            drain_capped(&mut stdout, &mut captured, cap, spill).await;
             child.wait().await
         };
 
@@ -352,6 +437,9 @@ pub(crate) async fn run_shell(
         kill_process_group(pid).await;
         let _ = child.kill().await;
     }
+    // Таймаут и отмена обрывают дренаж на полуслове — до его собственного
+    // flush дело не доходит, а путь к файлу модель сейчас получит.
+    captured.flush_spill().await;
 
     Ok(ShellRun {
         outcome,
@@ -365,9 +453,65 @@ struct Captured {
     head: Vec<u8>,
     tail: Vec<u8>,
     total: usize,
+    spill: Option<Spill>,
+}
+
+/// Файл с полным выводом команды ([`SpillDir`]).
+#[derive(Debug)]
+struct Spill {
+    path: PathBuf,
+    /// `None` — запись оборвалась ошибкой, дальше в файл не пишем.
+    file: Option<tokio::fs::File>,
+    written: u64,
+}
+
+impl Spill {
+    /// Дописать кусок вывода, не выходя за [`MAX_SPILL_BYTES`].
+    async fn write(&mut self, bytes: &[u8]) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let room = usize::try_from(MAX_SPILL_BYTES - self.written).unwrap_or(usize::MAX);
+        let bytes = &bytes[..bytes.len().min(room)];
+        if bytes.is_empty() {
+            return;
+        }
+        match file.write_all(bytes).await {
+            Ok(()) => self.written += bytes.len() as u64,
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "запись вывода bash оборвалась");
+                self.file = None;
+            }
+        }
+    }
+
+    /// Хвост маркера обрезки: где лежит вывод и готовые команды, чтобы его
+    /// посмотреть — с путём внутри. Слабая модель подсказку «посмотри через
+    /// `tail`» исполняет буквально (`tail -1` без файла, живой прогон
+    /// qwen3.5:9b) и дальше перезапускает команду с `| tail`; а это и
+    /// повторная работа, и, у команды с побочными эффектами, повторный эффект.
+    fn note(&self, total: usize) -> String {
+        let path = self.path.display();
+        let saved = if self.written >= total as u64 {
+            "Full output is in".to_string()
+        } else {
+            format!("The first {} bytes are in", self.written)
+        };
+        format!(
+            ". {saved} {path} — do not re-run the command, read the file: \
+             `tail -n 50 {path}` or `grep -n PATTERN {path}`"
+        )
+    }
 }
 
 impl Captured {
+    /// Дописать на диск то, что ещё в буфере файла полного вывода.
+    async fn flush_spill(&mut self) {
+        if let Some(file) = self.spill.as_mut().and_then(|spill| spill.file.as_mut()) {
+            let _ = file.flush().await;
+        }
+    }
+
     /// Текст результата: целиком, если влез, иначе голова, маркер обрезки и
     /// хвост. С одной головой маркер — последняя строка, как и раньше у
     /// `bash`.
@@ -380,11 +524,17 @@ impl Captured {
         }
 
         let mut output = String::from_utf8_lossy(&self.head).trim_end().to_string();
+        let spill = self
+            .spill
+            .as_ref()
+            .filter(|spill| spill.written > 0)
+            .map(|spill| spill.note(self.total))
+            .unwrap_or_default();
         if self.tail.is_empty() {
             push_line(
                 &mut output,
                 &format!(
-                    "{TRUNCATION_MARKER} kept the first {} of {} bytes",
+                    "{TRUNCATION_MARKER} kept the first {} of {} bytes{spill}",
                     self.head.len(),
                     self.total
                 ),
@@ -393,7 +543,7 @@ impl Captured {
             push_line(
                 &mut output,
                 &format!(
-                    "{TRUNCATION_MARKER} kept the first {} and the last {} of {} bytes",
+                    "{TRUNCATION_MARKER} kept the first {} and the last {} of {} bytes{spill}",
                     self.head.len(),
                     self.tail.len(),
                     self.total
@@ -412,10 +562,15 @@ impl Captured {
 /// записи и таймаут превратится в «зависание». Хвост держится буфером не
 /// больше удвоенного капа: лишнее срезается с начала пачкой, а не на каждом
 /// чанке.
+///
+/// Со `spill` вывод, переросший голову, целиком уходит ещё и в файл: файл
+/// заводится на первом лишнем байте и начинается с уже накопленной головы,
+/// так что короткий вывод диска не касается вовсе.
 async fn drain_capped<R: AsyncRead + Unpin>(
     reader: &mut R,
     captured: &mut Captured,
     cap: OutputCap,
+    spill: Option<&SpillDir>,
 ) {
     let mut chunk = [0u8; 8192];
     loop {
@@ -428,6 +583,22 @@ async fn drain_capped<R: AsyncRead + Unpin>(
                     let take = (cap.head - captured.head.len()).min(rest.len());
                     captured.head.extend_from_slice(&rest[..take]);
                     rest = &rest[take..];
+                }
+                if !rest.is_empty() {
+                    if captured.spill.is_none()
+                        && let Some((path, file)) = spill.and_then(SpillDir::create)
+                    {
+                        let mut spill = Spill {
+                            path,
+                            file: Some(tokio::fs::File::from_std(file)),
+                            written: 0,
+                        };
+                        spill.write(&captured.head).await;
+                        captured.spill = Some(spill);
+                    }
+                    if let Some(spill) = captured.spill.as_mut() {
+                        spill.write(rest).await;
+                    }
                 }
                 if cap.tail > 0 && !rest.is_empty() {
                     captured.tail.extend_from_slice(rest);
@@ -443,6 +614,7 @@ async fn drain_capped<R: AsyncRead + Unpin>(
         let excess = captured.tail.len() - cap.tail;
         captured.tail.drain(..excess);
     }
+    captured.flush_spill().await;
 }
 
 /// `kill -9` по всей группе процессов.
@@ -557,9 +729,160 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains(TRUNCATION_MARKER), "{}", out.content);
         assert!(out.content.contains("of 90000 bytes"), "{}", out.content);
-        // Полезная нагрузка + короткий маркер: заметно меньше исходных 90000.
-        assert!(out.content.len() < MAX_OUTPUT_BYTES + 200);
+        // Полезная нагрузка + маркер с путём к файлу: заметно меньше исходных 90000.
+        assert!(out.content.len() < MAX_OUTPUT_BYTES + 700);
         assert!(out.content.len() > MAX_OUTPUT_BYTES - 200);
+    }
+
+    /// Путь к файлу полного вывода из маркера обрезки.
+    fn spill_path(content: &str) -> PathBuf {
+        let marker = content
+            .lines()
+            .find(|line| line.starts_with(TRUNCATION_MARKER))
+            .unwrap_or_else(|| panic!("нет маркера обрезки: {content}"));
+        let path = marker
+            .split(" in ")
+            .nth(1)
+            .and_then(|rest| rest.split(" — ").next())
+            .unwrap_or_else(|| panic!("в маркере нет пути: {marker}"));
+        PathBuf::from(path)
+    }
+
+    /// Обрезанный вывод целиком лежит в файле, путь к которому назван в
+    /// маркере; файл достаётся следующей командой `bash`, виден только
+    /// владельцу и исчезает вместе с тулом.
+    #[tokio::test]
+    async fn truncated_output_is_saved_in_full_to_a_file_named_in_the_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let ctx = ToolCtx::new(dir.path());
+        let command = "seq 1 20000";
+        let out = tool.execute(json!({"command": command}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(" bytes. Full output is in "),
+            "{}",
+            out.content
+        );
+        let path = spill_path(&out.content);
+        // Маркер кончается готовыми командами с путём внутри.
+        assert!(
+            out.content.ends_with(&format!(
+                " — do not re-run the command, read the file: `tail -n 50 {path}` or \
+                 `grep -n PATTERN {path}`",
+                path = path.display()
+            )),
+            "{}",
+            &out.content[out.content.len() - 500..]
+        );
+
+        let expected: String = (1..=20000).map(|i| format!("{i}\n")).collect();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        // Не в проекте: cwd остаётся чистым.
+        assert!(!path.starts_with(dir.path()), "{}", path.display());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+
+        // Модель смотрит файл через `bash` — и вторая обрезка идёт в свой файл.
+        let tail = tool
+            .execute(
+                json!({"command": format!("tail -n 2 {}", path.display())}),
+                &ctx,
+            )
+            .await;
+        assert_eq!(tail.content, "19999\n20000");
+        let again = tool.execute(json!({"command": command}), &ctx).await;
+        let second = spill_path(&again.content);
+        assert_ne!(second, path);
+        assert_eq!(second.parent(), path.parent());
+
+        // Клон тула (тот же реестр) директорию держит; последний дроп — убирает.
+        let clone = tool.clone();
+        drop(tool);
+        assert!(path.exists());
+        drop(clone);
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    /// Вывод, влезший в кап, диска не касается: ни директории, ни файла.
+    #[tokio::test]
+    async fn output_within_the_cap_creates_no_file() {
+        let dir = TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let out = tool
+            .execute(json!({"command": "seq 1 100"}), &ToolCtx::new(dir.path()))
+            .await;
+        assert!(!out.content.contains(TRUNCATION_MARKER), "{}", out.content);
+        assert!(tool.spill.dir.get().is_none());
+    }
+
+    /// Файл полного вывода ограничен [`MAX_SPILL_BYTES`], и маркер говорит,
+    /// сколько в нём на самом деле.
+    #[tokio::test]
+    async fn the_saved_output_is_capped_and_the_marker_says_so() {
+        let dir = TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let total = MAX_SPILL_BYTES + 100_000;
+        let out = tool
+            .execute(
+                json!({"command": format!("yes 0123456789 | head -c {total}")}),
+                &ToolCtx::new(dir.path()),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(&format!(
+                "of {total} bytes. The first {MAX_SPILL_BYTES} bytes are in "
+            )),
+            "{}",
+            &out.content[out.content.len() - 400..]
+        );
+        let path = spill_path(&out.content);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_SPILL_BYTES);
+    }
+
+    /// Команда, убитая по таймауту, оставляет в файле то, что успела вывести.
+    #[tokio::test]
+    async fn a_timed_out_command_still_leaves_its_output_in_the_file() {
+        let dir = TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let out = tool
+            .execute(
+                json!({"command": "seq 1 20000; sleep 30", "timeout_seconds": 1}),
+                &ToolCtx::new(dir.path()),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("timed out"), "{}", out.content);
+        let saved = std::fs::read_to_string(spill_path(&out.content)).unwrap();
+        assert!(saved.ends_with("19999\n20000\n"), "{}", saved.len());
+    }
+
+    /// Без `spill` (post-edit сенсор) лишнее отбрасывается и маркер прежний.
+    #[tokio::test]
+    async fn without_a_spill_dir_the_overflow_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let run = run_shell(
+            "seq 1 20000",
+            dir.path(),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+            OutputCap::head(100),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            run.output
+                .ends_with("[output truncated] kept the first 100 of 108894 bytes"),
+            "{}",
+            run.output
+        );
     }
 
     /// Кап общего дренажа: с одной головой — формат `bash` как был (маркер
@@ -570,7 +893,7 @@ mod tests {
         async fn capture(input: &[u8], cap: OutputCap) -> String {
             let mut reader = input;
             let mut captured = Captured::default();
-            drain_capped(&mut reader, &mut captured, cap).await;
+            drain_capped(&mut reader, &mut captured, cap, None).await;
             captured.render()
         }
 

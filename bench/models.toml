@@ -1,6 +1,10 @@
 # Матрица v2 (2026-11-03): обновлена на свежие модели ollama-библиотеки.
 # qwen9 оставлен якорем — по нему сравниваем v1 (август) и v2 прогоны харнеса.
-# gpt-oss:20b локально исключён: битый блоб (см. docs/notes/e2e-findings-20260824.md)
+# Чистка 2026-11-15: убраны алиасы, чьих моделей на машине больше нет
+# (qwen27-udq8, qwen36c-bf16, coder64k, lightning30, laguna, mimo9,
+# ornith35), и glm52
+# (с 2026-11-05 тег маршрутизируется в glm-5.3). Их прогоны остаются в
+# bench/results/, конфигурация — в истории git.
 
 [[models]]
 alias = "qwen9"
@@ -42,19 +46,10 @@ model = "qwen3.8:27b"
 base_url = "http://localhost:11434/v1"
 timeout_multiplier = 3.0
 
-# Тот же 27B на ноуте, но через llama-server и квант Unsloth UD-Q8_K_XL
-# (29.3 GiB, KV F16) вместо nvfp4 ollama — эксперимент «квант против кванта»
-# (2026-11-10). Запуск сервера:
-#   llama-server --jinja -m ~/models/qwen3.8-27b-ud-q8/Qwen3.8-27B-UD-Q8_K_XL.gguf \
-#     -c 300000 -ngl 99 --port 8081 --alias qwen3.8-27b-udq8
-[[models]]
-alias = "qwen27-udq8"
-model = "qwen3.8-27b-udq8"
-base_url = "http://127.0.0.1:8081/v1"
-timeout_multiplier = 3.0
-
-# Тот же сервер и те же флаги, квант Unsloth UD-Q4_K_XL (16.35 GiB) —
-# третья точка «квант против кванта» (2026-11-10): nvfp4 ollama → UD-Q8 → UD-Q4.
+# Тот же 27B на ноуте, но через llama-server и квант Unsloth UD-Q4_K_XL
+# (16.35 GiB) вместо nvfp4 ollama — эксперимент «квант против кванта»
+# (2026-11-10): nvfp4 ollama → UD-Q8 → UD-Q4. Колонка UD-Q8 (`qwen27-udq8`)
+# убрана 2026-11-15 — GGUF удалён. Запуск сервера:
 #   llama-server --jinja -m ~/models/qwen3.8-27b-ud-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf \
 #     -c 300000 -ngl 99 --port 8081 --alias qwen3.8-27b-udq4
 [[models]]
@@ -75,8 +70,14 @@ model = "qwen3.8-max"
 base_url = "http://127.0.0.1:8092/v1"
 timeout_multiplier = 2.5
 
-# deepseek-v4.1-flash:cloud требует платного плана Ollama Cloud (HTTP 402);
-# gemma4:31b-cloud — облачная модель из Free-плана.
+# qwen4-max — модель подписки Qwen на ноябрь 2026, тот же прокси.
+[[models]]
+alias = "qwen4max"
+model = "qwen4-max"
+base_url = "http://127.0.0.1:8092/v1"
+timeout_multiplier = 2.5
+
+# gemma4:31b-cloud — облачная модель из Free-плана Ollama Cloud.
 [[models]]
 alias = "gemma31c"
 model = "gemma4:31b-cloud"
@@ -84,8 +85,8 @@ base_url = "http://localhost:11434/v1"
 timeout_multiplier = 2.5
 
 # --- Матрица v3 (2026-11-04): проектный тир + эксперимент «квант × железо». ---
-# Одна модель qwen3.6:35b-a3b-coding в четырёх ипостасях: q4 на Mac и на white
-# (RTX 5090), MLX-fp4 и mxfp8/bf16 — только Mac (в 32GB VRAM не влезают).
+# Одна модель qwen3.6:35b-a3b-coding в трёх ипостасях: q4 на Mac и на white
+# (RTX 5090), MLX-fp4 и mxfp8 — только Mac (bf16 удалён 2026-11-15).
 # Теги *-nvfp4 в ollama — это MLX-формат (Apple-only), на NVIDIA не идут.
 
 [[models]]
@@ -112,44 +113,6 @@ model = "qwen3.6:35b-a3b-coding-mxfp8"
 base_url = "http://localhost:11434/v1"
 timeout_multiplier = 2.5
 
-[[models]]
-alias = "qwen36c-bf16"
-model = "qwen3.6:35b-a3b-coding-bf16"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.5
-
-[[models]]
-alias = "coder64k"
-model = "qwen-coder-next-64k:latest"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.5
-
-[[models]]
-alias = "lightning30"
-model = "nemotron-3.5-lightning:30b"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.0
-
-[[models]]
-alias = "laguna"
-model = "laguna-xs-2.1:latest"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.0
-
-[[models]]
-alias = "mimo9"
-model = "mimo-v2.6:9b"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 1.5
-
-# Ornith-1.5 35B-A3B (ornith.ai, авг–окт 2026): MoE, tools+thinking, 256K.
-# Затянута 2026-11-05 как «свежая кодерская», смоук через mark2 чистый.
-[[models]]
-alias = "ornith35"
-model = "ornith-1.5:35b"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.0
-
 # Бесплатная облачная агентная модель Reflection (проверена 2026-11-03).
 [[models]]
 alias = "beam"
@@ -173,9 +136,11 @@ base_url = "https://api.z.ai/api/coding/paas/v4"
 api_key_env = "ZAI_API_KEY"
 timeout_multiplier = 2.5
 
+# --- 2026-12-07: Qwen4-35B-A3B Uncensored (Heretic v2, UD-Q4_K_XL) на white. ---
+# llama-server b12977 (CUDA 13.5), 128K, MTP-декодирование; LAN-only :18083.
+# Раннбук: infra scripts/white-qwen4/, журнал: infra docs/plans/20261207-white-qwen4-heretic.md.
 [[models]]
-alias = "glm52"
-model = "glm-5.2"
-base_url = "https://api.z.ai/api/coding/paas/v4"
-api_key_env = "ZAI_API_KEY"
-timeout_multiplier = 2.5
+alias = "qwen4u"
+model = "qwen4-heretic-v2"
+base_url = "http://white.local:18083/v1"
+timeout_multiplier = 1.5

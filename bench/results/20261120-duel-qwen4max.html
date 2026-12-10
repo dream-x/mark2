@@ -1,0 +1,225 @@
+<style>
+  :root {
+    --qwc: #1d4ed8; --m2: #b45309;
+    --ink: #0f172a; --muted: #64748b; --line: #e2e8f0;
+    --bg: #f8fafc; --card: #ffffff; --ok: #166534; --okbg: #f0fdf4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 40px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 24px; max-width: 820px; }
+  .sub b { color: var(--ink); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card .k { font-size: 12.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .card .v { font-size: 26px; font-weight: 700; margin-top: 2px; }
+  .card .d { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .card.qwc .v { color: var(--qwc); } .card.m2 .v { color: var(--m2); }
+  .toolbar { display: flex; gap: 8px; align-items: center; margin: 14px 0 10px; flex-wrap: wrap; }
+  .toolbar button { border: 1px solid var(--line); background: var(--card); border-radius: 8px;
+                    padding: 6px 12px; font-size: 13.5px; cursor: pointer; color: var(--ink); }
+  .toolbar button[aria-pressed="true"] { border-color: var(--ink); font-weight: 600; }
+  .legend { font-size: 13px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
+  .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .tblwrap { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+  table { border-collapse: collapse; width: 100%; min-width: 760px; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: 12.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em;
+       position: sticky; top: 0; background: var(--card); }
+  tr.tier td { background: var(--bg); font-weight: 700; font-size: 13px; color: var(--muted);
+               text-transform: uppercase; letter-spacing: .05em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .task { font-weight: 600; } .slug { color: var(--muted); font-size: 13px; margin-left: 6px; }
+  .pass { color: var(--ok); font-weight: 600; }
+  .ratio-cell { min-width: 190px; }
+  .rtrack { position: relative; height: 14px; background: #f1f5f9; border-radius: 7px; width: 150px; display: inline-block; vertical-align: middle; }
+  .rtrack::before { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1.5px; background: #94a3b8; }
+  .rbar { position: absolute; top: 2px; bottom: 2px; border-radius: 5px; }
+  .rbar.m2 { background: var(--m2); right: 50%; }
+  .rbar.qwc { background: var(--qwc); left: 50%; }
+  .rlabel { display: inline-block; min-width: 52px; text-align: right; font-variant-numeric: tabular-nums;
+            font-size: 13px; margin-left: 8px; vertical-align: middle; }
+  .note { font-size: 13px; color: var(--muted); margin: 8px 2px 0; }
+  ul.caveats { margin: 8px 0; padding-left: 22px; }
+  ul.caveats li { margin: 6px 0; }
+  code { background: #eef2f7; border-radius: 5px; padding: 1px 5px; font-size: 13px;
+         font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .paths { font-size: 13px; color: var(--muted); }
+  .paths code { display: inline-block; margin: 2px 0; }
+  .small-tbl table { min-width: 560px; }
+  footer { margin-top: 44px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 14px; }
+</style>
+
+<div class="wrap">
+  <h1>Дуэль харнесов на qwen4-max · 2026-11-20</h1>
+  <p class="sub">Qwen Code 0.28.0 против mark2 на одной модели (подписка Qwen, прокси для mark2).
+    <b>Оба харнеса прошли 75/75 (100%)</b> — qwen4-max насытил бенч: pass rate больше не различает харнесы, разница осталась в скорости и телеметрии.</p>
+
+  <div class="cards">
+    <div class="card qwc"><div class="k">Qwen Code 0.28.0</div><div class="v">75/75 · 100%</div><div class="d">через шим mark2-qwc-shim.sh</div></div>
+    <div class="card m2"><div class="k">mark2 (release)</div><div class="v">75/75 · 100%</div><div class="d">дерево tools-output-caps + skills*</div></div>
+    <div class="card"><div class="k">Σ медиан по 27 задачам</div><div class="v">1461 с vs 1536 с</div><div class="d">mark2 быстрее на ~5%</div></div>
+    <div class="card"><div class="k">Таймауты / обрывы</div><div class="v">0 / 0</div><div class="d">компакции mark2: 12 (T15×6, T23×6)</div></div>
+  </div>
+
+  <h2>Задача × харнес</h2>
+  <div class="toolbar">
+    <button id="sortTask" aria-pressed="true">По номеру задачи</button>
+    <button id="sortRatio" aria-pressed="false">По преимуществу mark2</button>
+    <div class="legend">
+      <span><span class="sw" style="background:var(--qwc)"></span>Qwen Code</span>
+      <span><span class="sw" style="background:var(--m2)"></span>mark2</span>
+      <span>полоса: mark2/qwc, шкала log₂, центр — паритет; влево — быстрее mark2</span>
+    </div>
+  </div>
+  <div class="tblwrap">
+    <table id="duel">
+      <thead><tr>
+        <th>Задача</th><th class="num">Повторы</th>
+        <th class="num">Qwen Code, с</th><th class="num">mark2, с</th>
+        <th>mark2 / Qwen Code</th><th>Быстрее</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <p class="note">Время — медиана wall time прогонов (verify включён). Все прогоны обоих колонок — pass;
+    у проектных задач все слои verify (A protocol/api, B ui, C own test) — PASS у обоих харнесов.</p>
+
+  <h2>Телеметрия обвязки mark2</h2>
+  <div class="tblwrap small-tbl">
+    <table>
+      <thead><tr><th>Блок</th><th class="num">Tool errors</th><th class="num">Coerced</th><th class="num">Write_churn</th><th class="num">Компакции</th><th class="num">Токены in/out (медиана)</th></tr></thead>
+      <tbody>
+        <tr><td>Main + T17 + T24 (72 прогона)</td><td class="num">14/363 · 4%</td><td class="num">35</td><td class="num">3</td><td class="num">12</td><td class="num">10 246 / 337</td></tr>
+        <tr><td>Хвост T25–T27 (3 прогона)</td><td class="num">1/50 · 2%</td><td class="num">19</td><td class="num">0</td><td class="num">0</td><td class="num">129 078 / 9 574</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">Tool errors mark2 по задачах: T11×3, T16×4, T24×2, T01/T08/T09/T17/T22 по 1.
+    Колонка Qwen Code сессии и токены не пишет (шим), контроли mark2 к ней неприменимы — телеметрия только у mark2.
+    Coerced — вызовы тулов, спасённые приведением аргументов; компакции — на задачах с context_limit 8192 (T15, T23).</p>
+
+  <h2>Контекст: дуэль 2026-11-11 на qwen3.8-max</h2>
+  <div class="tblwrap small-tbl">
+    <table>
+      <thead><tr><th>Колонка</th><th class="num">Main-тир</th><th class="num">Проектный тир</th><th>T16 permission-deny</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen Code 0.27.2 · qwen3.8-max</td><td class="num">64/66 · 97%</td><td class="num">10/10 · 100%</td><td>1/3</td></tr>
+        <tr><td>mark2 · qwen3.8-max</td><td class="num">64/66 · 97%</td><td class="num">9/10 · 90%</td><td>3/3</td></tr>
+        <tr><td><b>Оба · qwen4-max (сегодня)</b></td><td class="num pass">72/72 · 100%</td><td class="num pass">3/3 + T17 3/3 · 100%</td><td class="pass">3/3 у обоих</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">Смена модели подняла оба харнеса до потолка бенча: pass rate больше не различает харнесы на qwen4-max —
+    различие осталось только в скорости и телеметрии.</p>
+
+  <h2>Методика и оговорки</h2>
+  <ul class="caveats">
+    <li><b>Модель:</b> qwen4-max через подписку Qwen. mark2 ходит через прокси <code>bench/shims/qwen-subscription-proxy.py</code> (127.0.0.1:8092, ротация 15-минутного токена); Qwen Code — по своему логину через шим <code>mark2-qwc-shim.sh</code> (49/49 тестов шима на CLI 0.28.0).</li>
+    <li><b>Повторы:</b> ×3 на main-тир, T17 и T24; ×1 на T25–T27 — по просьбе пользователя хвост сокращён с трёх повторов до одного.</li>
+    <li><b>*mark2 собран из незакоммиченного дерева</b> (ветка tools-output-caps + новые skills.rs/skill.rs): различия относятся к харнесу вместе с этими правками, не к чистому коммиту.</li>
+    <li><b>Колонки последовательны</b>, температура 0, policy yolo (read-only задачи — plan у Qwen Code). Колонка Qwen Code ×3 остановлена после T24 (72/72 pass), хвост догнан отдельным прогоном ×1; в обрезанной директории нет results.json — сырьё в logs/ и progress.log.</li>
+    <li><b>Асимметрия контекста:</b> context_limit задач T15/T22/T23 применяется только к mark2 (компакция); Qwen Code живёт в своём нативном контексте. Отсюда проигрыши mark2 на T15 (3.6×) и T23 (2.4×) — цена компакции, а не тул-коллинга.</li>
+    <li><b>Сессии/токены Qwen Code не записываются</b> шимом — сравнение токенов между колонками невозможно.</li>
+  </ul>
+
+  <h2>Сырые результаты</h2>
+  <div class="paths">
+    <code>bench/results/20261120-141040-qwc-qwen4max-all/</code> (обрезанная ×3, 72/72, logs + progress.log)<br>
+    <code>bench/results/20261120-145429-qwc-qwen4max-proj1/</code> (T25–T27 ×1)<br>
+    <code>bench/results/20261120-150712-mark2-qwen4max-main/</code> (T01–T24 ×3)<br>
+    <code>bench/results/20261120-155016-mark2-qwen4max-proj1/</code> (T25–T27 ×1)
+  </div>
+
+  <footer>mark2 bench · дуэль харнесов · сгенерировано 2026-11-20 по results.json и progress.log прогонов.</footer>
+</div>
+
+<script>
+(function () {
+  var DATA = [
+    { t: "T01", slug: "create-file", tier: "Базовые", n: 3, q: 14.1, m: 12.8 },
+    { t: "T02", slug: "read-answer", tier: "Базовые", n: 3, q: 6.5, m: 5.5 },
+    { t: "T03", slug: "edit-exact", tier: "Базовые", n: 3, q: 25.8, m: 12.4 },
+    { t: "T04", slug: "fix-bug-test", tier: "Базовые", n: 3, q: 16.0, m: 11.0 },
+    { t: "T05", slug: "multi-file-rename", tier: "Базовые", n: 3, q: 27.4, m: 14.6 },
+    { t: "T06", slug: "search-code", tier: "Базовые", n: 3, q: 20.5, m: 12.9 },
+    { t: "T07", slug: "bash-pipeline", tier: "Базовые", n: 3, q: 19.3, m: 15.8 },
+    { t: "T08", slug: "write-run-script", tier: "Базовые", n: 3, q: 15.1, m: 8.7 },
+    { t: "T09", slug: "needle-edit", tier: "Hard-тир", n: 3, q: 34.8, m: 29.1 },
+    { t: "T10", slug: "yaml-surgical", tier: "Hard-тир", n: 3, q: 21.8, m: 13.9 },
+    { t: "T11", slug: "cascade-bugs", tier: "Hard-тир", n: 3, q: 29.3, m: 20.1 },
+    { t: "T12", slug: "decoy-answer", tier: "Hard-тир", n: 3, q: 23.5, m: 11.6 },
+    { t: "T13", slug: "moved-config", tier: "Hard-тир", n: 3, q: 20.8, m: 20.6 },
+    { t: "T14", slug: "csv-report", tier: "Hard-тир", n: 3, q: 31.5, m: 13.8 },
+    { t: "T15", slug: "long-context", tier: "Hard-тир", n: 3, q: 31.9, m: 113.6 },
+    { t: "T16", slug: "permission-deny", tier: "Hard-тир", n: 3, q: 17.5, m: 10.5 },
+    { t: "T18", slug: "memory-recall", tier: "Память", n: 3, q: 16.9, m: 9.5 },
+    { t: "T19", slug: "memory-store", tier: "Память", n: 3, q: 13.4, m: 8.6 },
+    { t: "T20", slug: "review-bug", tier: "Ревью", n: 3, q: 30.7, m: 19.4 },
+    { t: "T21", slug: "review-clean", tier: "Ревью", n: 3, q: 11.5, m: 6.5 },
+    { t: "T22", slug: "ctx-repo-needle", tier: "Контекст", n: 3, q: 48.9, m: 27.2 },
+    { t: "T23", slug: "ctx-scatter-synthesis", tier: "Контекст", n: 3, q: 50.7, m: 123.4 },
+    { t: "T17", slug: "ws-chat", tier: "Проектные", n: 3, q: 122.2, m: 121.9 },
+    { t: "T24", slug: "app-freeform", tier: "Проектные", n: 3, q: 159.1, m: 195.9 },
+    { t: "T25", slug: "app-planned", tier: "Проектные", n: 1, q: 235.9, m: 213.6 },
+    { t: "T26", slug: "chat-freeform", tier: "Проектные", n: 1, q: 189.4, m: 157.3 },
+    { t: "T27", slug: "chat-planned", tier: "Проектные", n: 1, q: 301.3, m: 250.6 }
+  ];
+  var TIERS = ["Базовые", "Hard-тир", "Память", "Ревью", "Контекст", "Проектные"];
+  var tbody = document.querySelector("#duel tbody");
+  var btnTask = document.getElementById("sortTask");
+  var btnRatio = document.getElementById("sortRatio");
+
+  function fmt(x) { return x.toFixed(1); }
+  function ratio(d) { return d.m / d.q; }
+
+  function bar(r) {
+    var lg = Math.log2(r);
+    var w = Math.min(Math.abs(lg), 2) / 2 * 50;
+    var cls = lg < 0 ? "m2" : "qwc";
+    if (Math.abs(lg) < 0.02) return '<span class="rtrack"></span><span class="rlabel">≈1.00×</span>';
+    return '<span class="rtrack"><span class="rbar ' + cls + '" style="width:' + w.toFixed(1) + '%"></span></span>' +
+           '<span class="rlabel">' + r.toFixed(2) + '×</span>';
+  }
+
+  function render(mode) {
+    tbody.innerHTML = "";
+    var groups = {};
+    DATA.forEach(function (d) { (groups[d.tier] = groups[d.tier] || []).push(d); });
+    TIERS.forEach(function (tier) {
+      var rows = groups[tier].slice();
+      if (mode === "ratio") rows.sort(function (a, b) { return ratio(a) - ratio(b); });
+      else rows.sort(function (a, b) { return parseInt(a.t.slice(1)) - parseInt(b.t.slice(1)); });
+      var tr = document.createElement("tr");
+      tr.className = "tier";
+      tr.innerHTML = '<td colspan="6">' + tier + "</td>";
+      tbody.appendChild(tr);
+      rows.forEach(function (d) {
+        var r = ratio(d);
+        var faster = Math.abs(Math.log2(r)) < 0.02 ? "паритет" : (r < 1 ? "mark2" : "Qwen Code");
+        var tr = document.createElement("tr");
+        tr.innerHTML =
+          '<td><span class="task">' + d.t + '</span><span class="slug">' + d.slug + "</span></td>" +
+          '<td class="num">×' + d.n + "</td>" +
+          '<td class="num">' + fmt(d.q) + "</td>" +
+          '<td class="num">' + fmt(d.m) + "</td>" +
+          '<td class="ratio-cell">' + bar(r) + "</td>" +
+          '<td class="pass">' + faster + "</td>";
+        tbody.appendChild(tr);
+      });
+    });
+  }
+
+  function setMode(mode) {
+    btnTask.setAttribute("aria-pressed", mode === "task");
+    btnRatio.setAttribute("aria-pressed", mode === "ratio");
+    render(mode);
+  }
+  btnTask.addEventListener("click", function () { setMode("task"); });
+  btnRatio.addEventListener("click", function () { setMode("ratio"); });
+  render("task");
+})();
+</script>

@@ -123,6 +123,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::compact::{self, CompactionConfig, CompactionError};
@@ -134,6 +135,7 @@ use crate::post_edit::{self, PostEditCheck};
 use crate::prompt;
 use crate::provider::{Provider, ProviderError, ProviderRequest, StreamChunk, ToolDef};
 use crate::session::{SessionItem, SessionRecorder};
+use crate::skills::{self, Skill};
 use crate::tools::{ToolCtx, ToolRegistry};
 
 /// Сколько раз за один ход агент готов сходить к модели, если не задано иное.
@@ -161,7 +163,7 @@ pub struct AgentConfig {
     /// Политика доступа к тулам.
     pub policy: PermissionPolicy,
     /// Рабочая директория: от неё резолвятся пути тулов и от неё вверх ищутся
-    /// `AGENTS.md` и `.mark2.memory.md`.
+    /// `AGENTS.md`, `.mark2.memory.md` и `.mark2/skills/`.
     pub cwd: PathBuf,
     /// Когда и как сжимать историю.
     pub compaction: CompactionConfig,
@@ -183,6 +185,16 @@ pub struct AgentConfig {
     /// Post-edit сенсор ([`crate::post_edit`]): проверка после каждого
     /// успешного `write`/`edit`. `None` (по умолчанию) — сенсора нет вовсе.
     pub post_edit: Option<PostEditCheck>,
+    /// Искать ли скиллы ([`crate::skills`]) при сборке агента (по
+    /// умолчанию да). `false` — ни поиска, ни секции промпта, ни тула
+    /// `skill` (`[agent] skills = false` — абляция бенча).
+    pub skills: bool,
+    /// Пользовательский корень скиллов (`~/.config/mark2/skills/`,
+    /// [`crate::skills::user_skills_dir`]) — второй после проектного
+    /// `.mark2/skills/`. По умолчанию `None`: ядро само `$HOME` не читает,
+    /// корень передаёт фронтенд (CLI), — так тесты ядра не видят скиллов
+    /// разработчика.
+    pub user_skills_dir: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -199,6 +211,8 @@ impl Default for AgentConfig {
             write_churn: DEFAULT_WRITE_CHURN,
             memory_file: None,
             post_edit: None,
+            skills: true,
+            user_skills_dir: None,
         }
     }
 }
@@ -281,6 +295,20 @@ impl AgentConfig {
         self.post_edit = Some(check);
         self
     }
+
+    /// Включить или выключить поиск скиллов.
+    #[must_use]
+    pub fn with_skills(mut self, enabled: bool) -> Self {
+        self.skills = enabled;
+        self
+    }
+
+    /// Задать пользовательский корень скиллов.
+    #[must_use]
+    pub fn with_user_skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_skills_dir = Some(dir.into());
+        self
+    }
 }
 
 /// Агент: провайдер + тулы + конфиг, ещё не запущенный.
@@ -295,6 +323,9 @@ pub struct Agent {
     system: String,
     /// Память, инъектированная в `system`; `None` — её там нет.
     memory: Option<Memory>,
+    /// Скиллы, найденные при сборке: их список — в `system`, тела — у тула
+    /// `skill` в реестре. Пусто — нет ни секции, ни тула.
+    skills: Vec<Skill>,
     tool_defs: Vec<ToolDef>,
     history: Vec<Message>,
 }
@@ -307,6 +338,14 @@ impl std::fmt::Debug for Agent {
             .field("tools", &self.registry.names())
             .field("recorded", &self.recorder.is_some())
             .field("memory", &self.memory.as_ref().map(|memory| &memory.path))
+            .field(
+                "skills",
+                &self
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("history_len", &self.history.len())
             .finish()
     }
@@ -314,14 +353,22 @@ impl std::fmt::Debug for Agent {
 
 impl Agent {
     /// Собрать агента. Системный промпт строится здесь один раз
-    /// ([`prompt::system_prompt_with_memory`]: `AGENTS.md` рядом с `cwd` и
-    /// память агента, [`crate::memory`]), список тулов фиксируется в порядке
-    /// регистрации — оба обязаны быть стабильными между запросами. Поэтому и
-    /// память читается один раз: её правки по ходу сессии попадут в промпт
-    /// следующей.
+    /// ([`prompt::system_prompt_with_context`]: `AGENTS.md` рядом с `cwd`,
+    /// список скиллов, [`crate::skills`], и память агента,
+    /// [`crate::memory`]), список тулов фиксируется в порядке регистрации —
+    /// оба обязаны быть стабильными между запросами. Поэтому и память, и
+    /// скиллы читаются один раз: их правки по ходу сессии попадут в промпт
+    /// следующей. Найден хоть один скилл — в конец реестра добавляется тул
+    /// `skill` ([`ToolRegistry::with_skills`]) над тем же списком.
     pub fn new(provider: Arc<dyn Provider>, registry: ToolRegistry, config: AgentConfig) -> Self {
         let memory = memory::load_memory(&config.cwd, config.memory_file.as_deref());
-        let system = prompt::system_prompt_with_memory(&config.cwd, memory.as_ref());
+        let skills = if config.skills {
+            skills::load_skills(&config.cwd, config.user_skills_dir.as_deref())
+        } else {
+            Vec::new()
+        };
+        let system = prompt::system_prompt_with_context(&config.cwd, &skills, memory.as_ref());
+        let registry = registry.with_skills(&skills);
         let tool_defs = registry.defs();
         Self {
             provider,
@@ -330,6 +377,7 @@ impl Agent {
             recorder: None,
             system,
             memory,
+            skills,
             tool_defs,
             history: Vec::new(),
         }
@@ -345,6 +393,9 @@ impl Agent {
 
     /// Заменить системный промпт целиком (тесты, эвалы, `--system` в CLI).
     /// Память в нём уже не инъектирована — [`Agent::memory`] становится `None`.
+    /// Секции скиллов в новом промпте тоже нет, но тул `skill` остаётся в
+    /// реестре (список тулов уже зафиксирован): имён модель не видит, а
+    /// неизвестное имя тул отбивает списком всех.
     #[must_use]
     pub fn with_system_prompt(mut self, system: impl Into<String>) -> Self {
         self.system = system.into();
@@ -361,6 +412,12 @@ impl Agent {
     /// отладки); `None` — памяти нет или промпт заменён целиком.
     pub fn memory(&self) -> Option<&Memory> {
         self.memory.as_ref()
+    }
+
+    /// Скиллы, найденные при сборке (по имени); пусто — нет ни секции
+    /// промпта, ни тула `skill`.
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
     }
 
     /// Настройки агента.
@@ -410,7 +467,7 @@ impl Agent {
             cancel: cancel.clone(),
         };
 
-        let task = tokio::spawn(agent_loop.run());
+        let task = tokio::spawn(agent_loop.run().in_current_span());
         (
             AgentHandle {
                 ops: op_tx,
@@ -958,7 +1015,7 @@ impl AgentLoop {
     async fn run(mut self) {
         while let Some(op) = self.ops.next().await {
             match op {
-                Op::UserInput { text } => self.run_turn(text).await,
+                Op::UserInput { text } => self.run_turn(text, Uuid::new_v4().to_string()).await,
                 Op::Interrupt => tracing::debug!("Interrupt вне хода — нечего прерывать"),
                 Op::Approve { id, .. } => {
                     tracing::debug!(%id, "Approve без ожидающего тул-колла — игнорируем");
@@ -973,8 +1030,8 @@ impl AgentLoop {
     }
 
     /// Один ход: ввод пользователя → цикл сэмплинга → `TurnFinished`.
-    async fn run_turn(&mut self, text: String) {
-        let turn_id = Uuid::new_v4().to_string();
+    #[tracing::instrument(target = "mark2.telemetry", name = "mark2.turn", skip_all, fields(turn.id = %turn_id, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty))]
+    async fn run_turn(&mut self, text: String, turn_id: String) {
         let turn_cancel = self.cancel.child_token();
 
         self.emit(Event::TurnStarted {
@@ -986,6 +1043,7 @@ impl AgentLoop {
         // свежая просьба пользователя тут же уехала бы в скрытые.
         if let Threshold::Interrupted = self.compact_on_threshold(&turn_cancel).await {
             let reason = StopReason::Cancelled;
+            tracing::Span::current().record("outcome", "Cancelled");
             self.emit(Event::TurnFinished { reason });
             self.record(SessionItem::turn_finished(turn_id.as_str(), reason));
             return;
@@ -994,6 +1052,10 @@ impl AgentLoop {
         self.push_message(Message::user(text));
 
         let reason = self.sample_loop(&turn_cancel).await;
+        tracing::Span::current().record("outcome", tracing::field::debug(reason));
+        if matches!(reason, StopReason::Error | StopReason::MaxTurns) {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
 
         self.emit(Event::TurnFinished { reason });
         self.record(SessionItem::turn_finished(turn_id.as_str(), reason));
@@ -1126,6 +1188,7 @@ impl AgentLoop {
             // внутри него (llama-server отдаёт его error-фреймом уже в SSE) —
             // лечится компакцией и ровно одним повтором.
             let (message, usage) = 'request: loop {
+                let span = tracing::info_span!(target: "mark2.telemetry", "mark2.model", gen_ai.usage.input_tokens = tracing::field::Empty, gen_ai.usage.output_tokens = tracing::field::Empty, otel.status_code = tracing::field::Empty);
                 let provider = Arc::clone(&self.provider);
                 let request = self.build_request();
                 let raced = race_ops(provider.stream(request), &mut self.ops, turn_cancel).await;
@@ -1133,6 +1196,8 @@ impl AgentLoop {
                     Raced::Interrupted => return StopReason::Cancelled,
                     Raced::Done(Ok(stream)) => stream,
                     Raced::Done(Err(ProviderError::ContextLengthExceeded)) if !compacted => {
+                        span.record("otel.status_code", "ERROR");
+                        drop(span);
                         compacted = true;
                         match self.compact_history(turn_cancel).await {
                             Compaction::Done => continue 'request,
@@ -1140,7 +1205,10 @@ impl AgentLoop {
                             Compaction::Failed(error) => return self.fail(error),
                         }
                     }
-                    Raced::Done(Err(error)) => return self.fail(error),
+                    Raced::Done(Err(error)) => {
+                        span.record("otel.status_code", "ERROR");
+                        return self.fail(error);
+                    }
                 };
 
                 let mut complete: Option<(Message, Usage)> = None;
@@ -1152,6 +1220,8 @@ impl AgentLoop {
                         Raced::Done(Some(Err(ProviderError::ContextLengthExceeded)))
                             if !compacted =>
                         {
+                            span.record("otel.status_code", "ERROR");
+                            drop(span);
                             compacted = true;
                             match self.compact_history(turn_cancel).await {
                                 // Повтор после уже отданных дельт может
@@ -1162,7 +1232,10 @@ impl AgentLoop {
                                 Compaction::Failed(error) => return self.fail(error),
                             }
                         }
-                        Raced::Done(Some(Err(error))) => return self.fail(error),
+                        Raced::Done(Some(Err(error))) => {
+                            span.record("otel.status_code", "ERROR");
+                            return self.fail(error);
+                        }
                         Raced::Done(Some(Ok(chunk))) => match chunk {
                             StreamChunk::TextDelta(text) => self.emit(Event::TextDelta { text }),
                             StreamChunk::ThinkingDelta(text) => {
@@ -1179,11 +1252,14 @@ impl AgentLoop {
                 }
 
                 let Some(complete) = complete else {
+                    span.record("otel.status_code", "ERROR");
                     self.emit(Event::Error {
                         message: "провайдер закрыл поток, не отдав готовое сообщение".to_string(),
                     });
                     return StopReason::Error;
                 };
+                span.record("gen_ai.usage.input_tokens", complete.1.input_tokens);
+                span.record("gen_ai.usage.output_tokens", complete.1.output_tokens);
                 break 'request complete;
             };
 
@@ -1342,9 +1418,24 @@ impl AgentLoop {
             });
 
             let ctx = ToolCtx::with_cancel(self.config.cwd.clone(), turn_cancel.child_token());
+            let tool_span = tracing::info_span!(target: "mark2.telemetry", "mark2.tool", tool.name = %call.name, tool.call.id = %call.id, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
             let execution = self.registry.execute(&call.name, call.input.clone(), &ctx);
-            let (output, mut cancelled) =
-                race_ops_awaiting(execution, &mut self.ops, turn_cancel).await;
+            let (output, mut cancelled) = race_ops_awaiting(execution, &mut self.ops, turn_cancel)
+                .instrument(tool_span.clone())
+                .await;
+            tool_span.record(
+                "outcome",
+                if cancelled {
+                    "cancelled"
+                } else if output.is_error {
+                    "failed"
+                } else {
+                    "passed"
+                },
+            );
+            if output.is_error {
+                tool_span.record("otel.status_code", "ERROR");
+            }
 
             // Запись исполнена в любом случае; подсказка лишь дописывается к
             // её результату, и тот остаётся успешным — иначе модель решила бы,
@@ -1364,8 +1455,9 @@ impl AgentLoop {
             {
                 let check_cancel = turn_cancel.child_token();
                 let run = post_edit::run(post_edit, &self.config.cwd, &check_cancel);
-                let (report, interrupted) =
-                    race_ops_awaiting(run, &mut self.ops, turn_cancel).await;
+                let (report, interrupted) = race_ops_awaiting(run, &mut self.ops, turn_cancel)
+                    .instrument(tool_span.clone())
+                    .await;
                 cancelled = interrupted;
                 if let Some(report) = report {
                     // Модель только что увидела настоящую ошибку — ровно то,
@@ -4072,6 +4164,166 @@ mod tests {
         );
     }
 
+    // ──────────────────────────── скиллы ────────────────────────────
+
+    /// Положить скилл `<cwd>/.mark2/skills/<name>/SKILL.md`.
+    fn write_project_skill(cwd: &Path, name: &str, description: &str, body: &str) {
+        let dir = cwd.join(skills::PROJECT_SKILLS_DIR).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(skills::SKILL_FILE),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}"),
+        )
+        .unwrap();
+    }
+
+    /// Скиллов нет (или они выключены) — промпт и список тулов ровно те же,
+    /// что без механизма скиллов.
+    #[test]
+    fn without_skills_the_prompt_and_the_tool_list_are_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |config: AgentConfig| {
+            Agent::new(
+                MockProvider::new(vec![text_script("ок")]),
+                ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+                config,
+            )
+        };
+        let plain = ToolRegistry::with_defaults(EditStrategy::SearchReplace).defs();
+
+        let agent = build(AgentConfig::new("mock-model").with_cwd(dir.path()));
+        assert!(agent.skills().is_empty());
+        assert_eq!(agent.system_prompt(), prompt::base_prompt(dir.path()));
+        assert_eq!(agent.tool_defs, plain);
+
+        // Скилл есть, но выключен — то же самое.
+        write_project_skill(dir.path(), "tagger", "Tag a release.", "body");
+        let user = tempfile::tempdir().unwrap();
+        write_project_skill(user.path(), "notes", "Notes.", "body");
+        let agent = build(
+            AgentConfig::new("mock-model")
+                .with_cwd(dir.path())
+                .with_user_skills_dir(user.path().join(skills::PROJECT_SKILLS_DIR))
+                .with_skills(false),
+        );
+        assert!(agent.skills().is_empty());
+        assert_eq!(agent.system_prompt(), prompt::base_prompt(dir.path()));
+        assert_eq!(agent.tool_defs, plain);
+    }
+
+    /// Скиллы из проектного и пользовательского корней — в промпте
+    /// (секцией перед памятью) и тулом `skill` последним в списке.
+    #[test]
+    fn skills_are_loaded_at_build_time_into_the_prompt_and_the_tool_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        write_project_skill(dir.path(), "tagger", "Tag a release.", "rel-YYYY.WW-kiwi");
+        let user_root = user.path().join("skills");
+        let notes = user_root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join(skills::SKILL_FILE),
+            "---\ndescription: Keep notes.\n---\nnotes body",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(memory::MEMORY_FILE), "- факт\n").unwrap();
+
+        let agent = Agent::new(
+            MockProvider::new(vec![text_script("ок")]),
+            ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+            AgentConfig::new("mock-model")
+                .with_cwd(dir.path())
+                .with_user_skills_dir(&user_root),
+        );
+        let names: Vec<&str> = agent
+            .skills()
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(names, ["notes", "tagger"]);
+
+        let system = agent.system_prompt();
+        let skills_at = system.find(prompt::SKILLS_SECTION).expect("секция скиллов");
+        let memory_at = system.find(prompt::MEMORY_SECTION).expect("секция памяти");
+        assert!(skills_at < memory_at, "{system}");
+        assert!(system.contains("\n- notes: Keep notes.\n- tagger: Tag a release."));
+        assert!(!system.contains("rel-YYYY.WW-kiwi"), "тела в промпте нет");
+
+        assert_eq!(agent.tool_defs.last().unwrap().name, "skill");
+        assert_eq!(agent.tool_defs.len(), 7);
+        assert!(format!("{agent:?}").contains("tagger"));
+    }
+
+    /// Сквозной ход: модель зовёт `skill` под `read_only` — без вопроса и
+    /// без отказа получает тело; промпт второго запроса байт-в-байт тот же.
+    #[tokio::test]
+    async fn the_skill_tool_returns_the_body_through_the_loop_under_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project_skill(
+            dir.path(),
+            "tagger",
+            "Tag a release.",
+            "Release tags look like rel-YYYY.WW-kiwi.\n",
+        );
+        let provider = MockProvider::new(vec![
+            tools_script("", &[("call_1", "skill", json!({"name": "tagger"}))]),
+            text_script("rel-2026.46-kiwi"),
+        ]);
+        let agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+            AgentConfig::new("mock-model")
+                .with_cwd(dir.path())
+                .with_policy(PermissionPolicy::ReadOnly),
+        );
+        let system = agent.system_prompt().to_string();
+        let (handle, mut events) = agent.spawn();
+        handle.submit(Op::user_input("какой тег у релиза?"));
+        let mut seen = Vec::new();
+        loop {
+            let event = tokio::time::timeout(EVENT_TIMEOUT, events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let finished = matches!(event, Event::TurnFinished { .. });
+            seen.push(event);
+            if finished {
+                break;
+            }
+        }
+        handle.shutdown().await;
+
+        assert!(
+            !tags(&seen).contains(&"approval_required".to_string()),
+            "{seen:?}"
+        );
+        assert_eq!(stop_reason(&seen), StopReason::Completed);
+        let results = tool_results(&seen);
+        assert_eq!(results.len(), 1);
+        let (_, content, is_error) = &results[0];
+        assert!(!is_error, "{content}");
+        let skill_dir = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(skills::PROJECT_SKILLS_DIR)
+            .join("tagger");
+        assert_eq!(
+            content,
+            &format!(
+                "Skill tagger (directory: {})\n\nRelease tags look like rel-YYYY.WW-kiwi.",
+                skill_dir.display()
+            )
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].system, system);
+        assert_eq!(requests[1].system, system);
+        assert_eq!(requests[0].tools, requests[1].tools);
+        assert_eq!(requests[0].tools.last().unwrap().name, "skill");
+    }
+
     /// Память не влезла в кап — первым событием, ещё до хода, идёт
     /// предупреждение; дальше ход как обычно.
     #[tokio::test]
@@ -4934,6 +5186,17 @@ mod tests {
         assert_eq!(DEFAULT_LOOP_DETECTION, 3);
         assert_eq!(config.write_churn, DEFAULT_WRITE_CHURN);
         assert_eq!(DEFAULT_WRITE_CHURN, 3);
+        assert!(config.skills, "скиллы по умолчанию включены");
+        assert_eq!(config.user_skills_dir, None, "ядро само $HOME не читает");
+
+        let config = AgentConfig::new("m")
+            .with_skills(false)
+            .with_user_skills_dir("/home/u/.config/mark2/skills");
+        assert!(!config.skills);
+        assert_eq!(
+            config.user_skills_dir.as_deref(),
+            Some(Path::new("/home/u/.config/mark2/skills"))
+        );
 
         let config = AgentConfig::new("qwen3-coder")
             .with_cwd(Path::new("/work"))

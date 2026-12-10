@@ -58,6 +58,11 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-blocking-client"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+
 # Прочее
 # regex: поиск тулом `grep` (линейное время, без катастрофического бэктрекинга).
 regex = "1"

@@ -1,0 +1,542 @@
+<style>
+  :root{
+    --bg:#f7f8fa; --panel:#ffffff; --ink:#111827; --muted:#6b7280; --line:#e5e7eb;
+    --accent:#1d4ed8; --pass:#166534; --fail:#b91c1c; --pass-bg:#e7f2ec; --fail-bg:#f9e9e9;
+    --chip:#eef2ff; --radius:10px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:1400px;margin:0 auto;padding:20px 16px 60px}
+  header h1{margin:0 0 4px;font-size:24px;letter-spacing:-.01em}
+  header .sub{margin:0;color:var(--muted);font-size:13px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    padding:14px 16px;margin-top:16px}
+  .panel h2{margin:0 0 10px;font-size:15px;font-weight:650}
+  .hint{color:var(--muted);font-size:12px;margin:0 0 10px}
+  .controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .controls label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:3px}
+  select,input[type=search]{font:13px inherit;padding:6px 8px;border:1px solid var(--line);
+    border-radius:8px;background:#fff;color:var(--ink);max-width:340px}
+  button{font:12px inherit;padding:5px 10px;border:1px solid var(--line);border-radius:8px;
+    background:#fff;color:var(--ink);cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;
+    border:1px solid var(--line);background:#fff;cursor:pointer;font-size:12px;user-select:none}
+  .chip .dot{width:8px;height:8px;border-radius:50%;flex:none}
+  .chip.on{background:var(--chip);border-color:var(--accent);color:var(--accent);font-weight:600}
+  .chip .hw{color:var(--muted);font-size:11px}
+  .chip.on .hw{color:var(--accent)}
+  .tagbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .tag{padding:3px 8px;border-radius:999px;border:1px solid var(--line);background:#fff;
+    cursor:pointer;font-size:11px;color:var(--muted)}
+  .tag.on{background:var(--ink);border-color:var(--ink);color:#fff}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:16px}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
+  .kpi .v{font-size:22px;font-weight:700;letter-spacing:-.02em}
+  .kpi .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
+  .table-scroll{overflow-x:auto;max-width:100%}
+  table{border-collapse:collapse;width:100%;font-size:12.5px}
+  th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);
+    background:#fafbfc;position:sticky;top:0;cursor:pointer;user-select:none}
+  th:hover{color:var(--accent)}
+  tbody tr:hover{background:#f3f6fd}
+  tr.sel{background:#eef2ff}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  .badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;border:1px solid var(--line)}
+  .badge.rtx5090{background:#e7f2ec;color:var(--pass);border-color:#bcd9c6}
+  .badge.mac{background:#eef2ff;color:var(--accent);border-color:#c7d2fe}
+  .badge.cloud{background:#f3e8ff;color:#6b21a8;border-color:#e9d5ff}
+  .badge.strata{background:#fef3c7;color:#92400e;border-color:#fde68a}
+  .badge.other{background:#f3f4f6;color:var(--muted)}
+  .rate{font-weight:700}
+  .rate.good{color:var(--pass)} .rate.bad{color:var(--fail)} .rate.mid{color:#92400e}
+  .bars{display:flex;flex-direction:column;gap:5px}
+  .bar-row{display:grid;grid-template-columns:170px 1fr 110px;gap:8px;align-items:center;font-size:12px}
+  .bar-track{background:#eef0f3;border-radius:5px;height:16px;overflow:hidden}
+  .bar-fill{height:100%;background:var(--accent);border-radius:5px 0 0 5px}
+  .bar-label{color:var(--muted);font-variant-numeric:tabular-nums;text-align:right}
+  .matrix-scroll{max-height:70vh;overflow:auto}
+  #matrix th{position:sticky;top:0;z-index:2}
+  #matrix th:first-child,#matrix td:first-child{position:sticky;left:0;background:#fff;z-index:1;
+    border-right:1px solid var(--line);font-weight:600}
+  #matrix th:first-child{z-index:3;background:#fafbfc}
+  #matrix th a.tlink{color:inherit;text-decoration:none}
+  #matrix th a.tlink:hover{color:var(--accent);text-decoration:underline}
+  .hint a{color:var(--accent)}
+  #matrix td.cell{text-align:center;cursor:pointer;min-width:56px;border-right:1px solid #f1f2f4}
+  #matrix td.cell:hover{outline:2px solid var(--accent);outline-offset:-2px}
+  #matrix .sym{font-weight:700;font-size:13px}
+  #matrix .t{display:block;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+  #matrix td.p1{background:var(--pass-bg)} #matrix td.p0{background:var(--fail-bg)}
+  #matrix td.pm{background:#fdf6e3}
+  #matrix th.tier-project{border-top:3px solid #6b21a8}
+  #matrix th.tier-hard{border-top:3px solid var(--fail)}
+  #matrix th.tier-context{border-top:3px solid var(--accent)}
+  #matrix th.tier-memory{border-top:3px solid #0e7490}
+  #matrix th.tier-review{border-top:3px solid #92400e}
+  #matrix th.tier-base{border-top:3px solid var(--pass)}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-bottom:8px}
+  .legend span{display:inline-flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;display:inline-block;border:1px solid var(--line)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+  .card{border:1px solid var(--line);border-radius:var(--radius);padding:12px}
+  .card h3{margin:0 0 4px;font-size:13.5px}
+  .card .spec{color:var(--muted);font-size:12px;margin:0 0 8px}
+  .card ul{margin:0;padding-left:16px;font-size:12px}
+  .card li{margin:2px 0}
+  #detailPanel .rec{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px}
+  #detailPanel .rec .meta{display:flex;gap:10px;flex-wrap:wrap;color:var(--muted);margin-bottom:4px}
+  #detailPanel pre{margin:4px 0 0;padding:6px 8px;background:#f6f7f9;border-radius:6px;
+    font-size:11px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto}
+  .ok{color:var(--pass);font-weight:700} .no{color:var(--fail);font-weight:700}
+  footer{margin-top:20px;color:var(--muted);font-size:11.5px}
+  .empty{color:var(--muted);padding:14px;text-align:center}
+  @media (max-width:700px){
+    .bar-row{grid-template-columns:110px 1fr 80px}
+    .wrap{padding:12px 8px 40px}
+  }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>mark2 bench — модели, железо, тулзы</h1>
+    <p class="sub" id="subtitle"></p>
+  </header>
+
+  <section class="panel">
+    <h2>Выборка</h2>
+    <div class="controls">
+      <label>Режим
+        <select id="mode">
+          <option value="all" selected>Все прогоны (агрегат по модели)</option>
+          <option value="latest">Последний прогон каждой модели</option>
+          <option value="run">Конкретный прогон</option>
+        </select>
+      </label>
+      <label>Прогон
+        <select id="runSel" disabled></select>
+      </label>
+      <label>Ячейки матрицы
+        <select id="metric">
+          <option value="pass">вердикт</option>
+          <option value="time">медиана времени</option>
+        </select>
+      </label>
+      <label>Поиск модели
+        <input type="search" id="search" placeholder="alias или model id…">
+      </label>
+      <button id="selAll">все</button>
+      <button id="selNone">снять</button>
+      <button id="selInvert">инвертировать</button>
+      <button id="share" class="primary">поделиться</button>
+    </div>
+    <div class="chips" id="chips"></div>
+    <div class="tagbar" id="tagbar"></div>
+    <p class="hint" style="margin-top:8px">Клик по чипу — выделить/снять модель. Клик по ячейке матрицы — детали проверки (verify, stop_reason, ошибки тулов).
+    Режимы: «все прогоны» — агрегат по всей истории модели (надёжный pass rate); «последний прогон» — срез последнего запуска (может быть smoke на 1–4 задачи); «конкретный прогон» — одна матрица целиком.
+    «поделиться» копирует ссылку с текущими фильтрами в адресной строке — при открытии ссылки выборка восстановится.</p>
+  </section>
+
+  <section class="kpis" id="kpis"></section>
+
+  <section class="panel">
+    <h2>Сравнение моделей</h2>
+    <p class="hint">Клик по заголовку — сортировка. Строка подсвечивается при выделении модели.</p>
+    <div class="table-scroll"><table id="cmp"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Pass rate (доля пройденных повторов)</h2>
+    <div class="bars" id="bars"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Матрица модель × задача</h2>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--pass-bg)"></i>✓ пройден</span>
+      <span><i class="sw" style="background:var(--fail-bg)"></i>✗ провален</span>
+      <span><i class="sw" style="background:#fdf6e3"></i>n/m — смешанные повторы</span>
+      <span>цвет полоски сверху — тир: base / hard / context / memory / review / project</span>
+      <span>номер задачи в шапке — ссылка на её текст (prompt.md) на GitHub</span>
+    </div>
+    <div class="table-scroll matrix-scroll"><table id="matrix"></table></div>
+  </section>
+
+  <section class="panel" id="detailPanel" hidden>
+    <h2 id="detailTitle">Детали</h2>
+    <div id="detailBody"></div>
+    <button id="detailClose">закрыть</button>
+  </section>
+
+  <section class="panel">
+    <h2>Железо и эндпоинты</h2>
+    <div class="cards" id="hardware"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Прогоны</h2>
+    <p class="hint">«открыть» — переключает выборку на этот прогон.</p>
+    <div class="table-scroll"><table id="runsTable"></table></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<script>
+const DATA = __DATA__;
+const TASKS = DATA.tasks, RUNS = DATA.runs, RECS = DATA.records;
+const taskById = Object.fromEntries(TASKS.map(t=>[t.id,t]));
+const runById = Object.fromEntries(RUNS.map(r=>[r.id,r]));
+const aliases = [...new Set(RECS.map(r=>r.alias))].filter(Boolean).sort();
+const hwByAlias = {};
+for (const r of RECS) if (r.hw && !hwByAlias[r.alias]) hwByAlias[r.alias] = r.hw;
+const modelIdByAlias = {};
+for (const r of RECS) if (r.model_id && !modelIdByAlias[r.alias]) modelIdByAlias[r.alias] = r.model_id;
+
+const state = {
+  mode:'all', runId:null, selected:new Set(aliases), tag:null,
+  metric:'pass', search:'', sort:{key:'passRate',dir:-1}, detail:null
+};
+
+const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const taskUrl = tk => `https://github.com/dream-x/mark2/blob/main/bench/tasks/${tk.id}-${tk.slug}/prompt.md`;
+const median = a => { if(!a.length) return null; const s=[...a].sort((x,y)=>x-y); const m=s.length>>1;
+  return s.length%2 ? s[m] : (s[m-1]+s[m])/2; };
+const fmtS = v => v==null?'—':(v>=100?Math.round(v)+'s':v.toFixed(1)+'s');
+const fmtN = v => v==null?'—':v.toLocaleString('ru-RU');
+const pct = (p,n) => n? Math.round(100*p/n) : 0;
+const rateCls = r => r>=90?'good':r>=60?'mid':'bad';
+
+function latestRunPerAlias(){
+  const best={};
+  for(const run of RUNS){
+    const t = run.finished || run.started || run.id;
+    for(const m of run.models){
+      if(!best[m.alias] || t > (best[m.alias].finished||best[m.alias].started||best[m.alias].id)) best[m.alias]=run;
+    }
+  }
+  return best;
+}
+function activeRecords(){
+  let recs;
+  if(state.mode==='run') recs = RECS.filter(r=>r.run===state.runId);
+  else if(state.mode==='all') recs = RECS;
+  else { const best=latestRunPerAlias();
+    recs = RECS.filter(r=>best[r.alias] && r.run===best[r.alias].id); }
+  if(state.tag) recs = recs.filter(r=>(taskById[r.task]?.tags||[]).includes(state.tag));
+  if(state.search){ const q=state.search.toLowerCase();
+    recs = recs.filter(r=>r.alias.toLowerCase().includes(q)||(r.model_id||'').toLowerCase().includes(q)); }
+  return recs.filter(r=>state.selected.has(r.alias));
+}
+function aggregate(recs){
+  const by={};
+  for(const r of recs){ (by[r.alias] ||= []).push(r); }
+  return Object.entries(by).map(([alias,rs])=>{
+    const pass=rs.filter(r=>r.pass).length;
+    const walls=rs.map(r=>r.wall).filter(v=>v!=null);
+    const tools=rs.reduce((s,r)=>s+(r.tools||0),0);
+    const terr=rs.reduce((s,r)=>s+(r.tool_errors||0),0);
+    return {
+      alias, model_id:rs[0].model_id, hw:rs[0].hw||hwByAlias[alias]||{device:'other',label:'?'},
+      n:rs.length, pass, passRate:pct(pass,rs.length),
+      medWall:median(walls), medIn:median(rs.map(r=>r.tin).filter(v=>v!=null)),
+      medOut:median(rs.map(r=>r.tout).filter(v=>v!=null)),
+      tools, terr, terrRate:tools?pct(terr,tools):0,
+      coerced:rs.reduce((s,r)=>s+(r.coerced||0),0),
+      churn:rs.reduce((s,r)=>s+(r.churn||0),0),
+      loop:rs.reduce((s,r)=>s+(r.loop||0),0),
+      comp:rs.reduce((s,r)=>s+(r.compactions||0),0),
+      timeouts:rs.filter(r=>r.timed_out).length,
+      runs:[...new Set(rs.map(r=>r.run))].length
+    };
+  });
+}
+function visibleTasks(){
+  let ts=TASKS;
+  if(state.tag) ts=ts.filter(t=>t.tags.includes(state.tag));
+  return ts;
+}
+
+function renderSubtitle(){
+  const recs=activeRecords(); const agg=aggregate(recs);
+  const best=[...agg].sort((a,b)=>b.passRate-a.passRate||b.n-a.n)[0];
+  const totalPass=recs.filter(r=>r.pass).length;
+  document.getElementById('subtitle').textContent =
+    `${RUNS.length} прогонов · ${aliases.length} моделей · ${RECS.length} повторов в базе; `+
+    `в выборке: ${agg.length} моделей, ${recs.length} повторов, pass ${pct(totalPass,recs.length)}%`+
+    (best?` · лидер: ${best.alias} (${best.passRate}%, ${best.pass}/${best.n})`:'');
+}
+function renderChips(){
+  const el=document.getElementById('chips'); el.innerHTML='';
+  const q=state.search.toLowerCase();
+  for(const a of aliases){
+    if(q && !a.toLowerCase().includes(q) && !(modelIdByAlias[a]||'').toLowerCase().includes(q)) continue;
+    const hw=hwByAlias[a]||{device:'other',label:'?'};
+    const c=document.createElement('span');
+    c.className='chip'+(state.selected.has(a)?' on':'');
+    c.innerHTML=`<i class="dot" style="background:${dotColor(hw.device)}"></i>${esc(a)} <span class="hw">${esc(hw.label)}</span>`;
+    c.onclick=()=>{ state.selected.has(a)?state.selected.delete(a):state.selected.add(a); renderAll(); };
+    el.appendChild(c);
+  }
+}
+function dotColor(d){return {rtx5090:'#166534',mac:'#1d4ed8',cloud:'#6b21a8',strata:'#b45309',other:'#6b7280'}[d]||'#6b7280';}
+function renderTags(){
+  const el=document.getElementById('tagbar'); el.innerHTML='';
+  const tags=[...new Set(TASKS.flatMap(t=>t.tags))].sort();
+  const all=document.createElement('span');
+  all.className='tag'+(state.tag?'':' on'); all.textContent='все задачи';
+  all.onclick=()=>{state.tag=null;renderAll();}; el.appendChild(all);
+  for(const t of tags){
+    const s=document.createElement('span');
+    s.className='tag'+(state.tag===t?' on':''); s.textContent=t;
+    s.onclick=()=>{state.tag=state.tag===t?null:t;renderAll();}; el.appendChild(s);
+  }
+}
+function renderKpis(){
+  const recs=activeRecords(); const agg=aggregate(recs);
+  const pass=recs.filter(r=>r.pass).length;
+  const walls=recs.map(r=>r.wall).filter(v=>v!=null);
+  const tools=recs.reduce((s,r)=>s+(r.tools||0),0), terr=recs.reduce((s,r)=>s+(r.tool_errors||0),0);
+  const to=recs.filter(r=>r.timed_out).length;
+  const cards=[
+    [agg.length,'моделей в выборке'],[recs.length,'повторов'],
+    [pct(pass,recs.length)+'%','pass rate'],[fmtS(median(walls)),'медиана времени'],
+    [pct(terr,tools)+'%','ошибки тулов ('+terr+'/'+tools+')'],[to,'таймаутов']
+  ];
+  document.getElementById('kpis').innerHTML=cards.map(([v,l])=>
+    `<div class="kpi"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join('');
+}
+const CMP_COLS=[
+  ['alias','модель',0],['hw','железо',0],['model_id','model id',0],['runs','прог.',1],
+  ['n','повт.',1],['passRate','pass %',1],['medWall','медиана',1],
+  ['medIn','tok in',1],['medOut','tok out',1],['tools','тулзы',1],['terr','ош. тулов',1],
+  ['terrRate','ош. %',1],['coerced','coerced',1],['churn','churn',1],['loop','loop',1],
+  ['comp','комп.',1],['timeouts','таймауты',1]
+];
+function renderCmp(){
+  const agg=aggregate(activeRecords());
+  const {key,dir}=state.sort;
+  agg.sort((a,b)=>{ const x=a[key],y=b[key];
+    if(typeof x==='string') return dir*x.localeCompare(y);
+    return dir*((x??-1)-(y??-1)); });
+  const t=document.getElementById('cmp');
+  t.innerHTML='<thead><tr>'+CMP_COLS.map(([k,l,num])=>
+    `<th class="${num?'num':''}" data-k="${k}">${esc(l)}${key===k?(dir>0?' ▲':' ▼'):''}</th>`).join('')+'</tr></thead><tbody>'+
+    agg.map(a=>{
+      const cells=CMP_COLS.map(([k,,num])=>{
+        let v=a[k];
+        if(k==='hw') v=`<span class="badge ${esc(a.hw.device)}">${esc(a.hw.label)}</span>`;
+        else if(k==='passRate') v=`<span class="rate ${rateCls(v)}">${v}%</span> <span style="color:var(--muted)">${a.pass}/${a.n}</span>`;
+        else if(k==='medWall') v=fmtS(v);
+        else if(k==='medIn'||k==='medOut') v=fmtN(v==null?null:Math.round(v));
+        else if(k==='alias') v=`<strong>${esc(v)}</strong>`;
+        else if(num) v=fmtN(v);
+        else v=esc(v);
+        return `<td class="${num?'num':''}">${v}</td>`;
+      }).join('');
+      return `<tr class="${state.selected.has(a.alias)?'sel':''}" data-a="${esc(a.alias)}">${cells}</tr>`;
+    }).join('')+'</tbody>';
+  t.querySelectorAll('th').forEach(th=>th.onclick=()=>{
+    const k=th.dataset.k;
+    state.sort = state.sort.key===k ? {key:k,dir:-state.sort.dir} : {key:k,dir:k==='alias'||k==='hw'||k==='model_id'?1:-1};
+    renderCmp(); renderMatrix(); renderBars(); syncUrl();
+  });
+}
+function renderBars(){
+  const agg=aggregate(activeRecords()).sort((a,b)=>b.passRate-a.passRate||b.n-a.n);
+  const el=document.getElementById('bars');
+  if(!agg.length){el.innerHTML='<div class="empty">нет данных в выборке</div>';return;}
+  el.innerHTML=agg.map(a=>
+    `<div class="bar-row"><span title="${esc(a.model_id||'')}">${esc(a.alias)}</span>
+     <div class="bar-track"><div class="bar-fill" style="width:${a.passRate}%"></div></div>
+     <span class="bar-label">${a.passRate}% · ${a.pass}/${a.n}</span></div>`).join('');
+}
+function renderMatrix(){
+  const recs=activeRecords(); const ts=visibleTasks();
+  const agg=aggregate(recs).sort((a,b)=>b.passRate-a.passRate||a.alias.localeCompare(b.alias));
+  const byKey={};
+  for(const r of recs){ (byKey[r.alias+'|'+r.task] ||= []).push(r); }
+  const t=document.getElementById('matrix');
+  if(!agg.length||!ts.length){t.innerHTML='<tbody><tr><td class="empty">нет данных</td></tr></tbody>';return;}
+  let head='<thead><tr><th>модель</th>'+ts.map(tk=>
+    `<th class="tier-${tk.tier}" title="${esc(tk.slug)} · ${esc(tk.tags.join(', '))} · timeout ${tk.timeout??'—'}s"><a class="tlink" href="${taskUrl(tk)}" target="_blank" rel="noopener" title="текст задачи на GitHub">${tk.id}</a><span class="t">${esc(tk.slug.slice(0,10))}</span></th>`).join('')+'</tr></thead>';
+  let body='<tbody>'+agg.map(a=>{
+    const cells=ts.map(tk=>{
+      const rs=byKey[a.alias+'|'+tk.id]||[];
+      if(!rs.length) return '<td class="cell" style="color:#cbd5e1">·</td>';
+      const p=rs.filter(r=>r.pass).length, rate=pct(p,rs.length);
+      const mw=median(rs.map(r=>r.wall).filter(v=>v!=null));
+      const cls=rs.length===1?(p?'p1':'p0'):(rate===100?'p1':rate===0?'p0':'pm');
+      const sym=rs.length===1?(p?'<span class="sym ok">✓</span>':'<span class="sym no">✗</span>')
+        :`<span class="sym">${p}/${rs.length}</span>`;
+      const label=state.metric==='time'?fmtS(mw):(rs.length===1?fmtS(mw):`${rate}%`);
+      return `<td class="cell ${cls}" data-a="${esc(a.alias)}" data-t="${tk.id}" title="${esc(a.alias)} × ${tk.id}: ${p}/${rs.length}, медиана ${fmtS(mw)}">${sym}<span class="t">${label}</span></td>`;
+    }).join('');
+    return `<tr><td>${esc(a.alias)} <span class="badge ${esc(a.hw.device)}" style="font-size:10px">${esc(a.hw.device)}</span></td>${cells}</tr>`;
+  }).join('')+'</tbody>';
+  t.innerHTML=head+body;
+  t.querySelectorAll('td.cell[data-a]').forEach(td=>td.onclick=()=>showDetail(td.dataset.a,td.dataset.t));
+}
+function showDetail(alias,task){
+  const recs=activeRecords().filter(r=>r.alias===alias&&r.task===task)
+    .sort((a,b)=>(b.started||'').localeCompare(a.started||''));
+  const tk=taskById[task];
+  document.getElementById('detailTitle').textContent=`${alias} × ${task} ${tk?tk.slug:''} — ${recs.length} повт.`;
+  const body=document.getElementById('detailBody');
+  body.innerHTML = (tk?`<p class="hint">тир ${esc(tk.tier)} · теги ${esc(tk.tags.join(', '))} · timeout ${tk.timeout??'—'}s${tk.context_limit?` · context_limit ${tk.context_limit}`:''}${tk.policy?` · policy ${esc(tk.policy)}`:''} · <a href="${taskUrl(tk)}" target="_blank" rel="noopener">задача ↗</a></p>`:'')+
+    recs.map(r=>`<div class="rec">
+      <div class="meta"><strong class="${r.pass?'ok':'no'}">${r.pass?'PASS':'FAIL'}</strong>
+        <span>прогон ${esc(r.run)}</span><span>повтор ${r.repeat??'—'}</span>
+        <span>${fmtS(r.wall)}</span><span>exit ${r.exit??'—'}</span>
+        <span>stop ${esc(r.stop||'—')}</span><span>verify exit ${r.verify_exit??'—'}</span>
+        <span>тулзы ${r.tools??0} (ош. ${r.tool_errors??0})</span>
+        <span>tok ${fmtN(r.tin)}/${fmtN(r.tout)}</span>${r.timed_out?'<span class="no">TIMEOUT</span>':''}</div>
+      ${r.verify_stderr?`<pre>${esc(r.verify_stderr)}</pre>`:''}
+      ${r.error?`<pre>error: ${esc(r.error)}</pre>`:''}
+    </div>`).join('') || '<div class="empty">нет записей</div>';
+  document.getElementById('detailPanel').hidden=false;
+  document.getElementById('detailPanel').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+function renderHardware(){
+  const agg=aggregate(activeRecords());
+  const groups={};
+  for(const a of agg){ (groups[a.hw.device] ||= {label:a.hw.label,detail:a.hw.detail,models:[]}).models.push(a); }
+  const specs={
+    rtx5090:'RTX 5090 32 GB VRAM · i9-13900K · 188 GiB RAM · Arch Linux',
+    mac:'MacBook Pro 16″ (M4 Max) · 128 GB unified memory · macOS · Ollama 0.40.19 · llama-server 1.1.0 (b12774) · MLX 0.30.5',
+    cloud:'z.ai Coding Plan (GLM) · Qwen subscription (proxy) · Ollama Cloud',
+    strata:'Strata inkling-2-mini-sq-20 · эндпоинт 127.0.0.1:8094',
+    other:'эндпоинт не классифицирован'
+  };
+  const names={rtx5090:'RTX 5090 (Arch)',mac:'Mac (M4 Max)',cloud:'Облако',strata:'Strata',other:'Прочее'};
+  const el=document.getElementById('hardware');
+  el.innerHTML=Object.entries(groups).map(([d,g])=>
+    `<div class="card"><h3><span class="badge ${esc(d)}">${esc(names[d]||d)}</span></h3>
+     <p class="spec">${esc(specs[d]||g.detail||'')}</p>
+     <ul>${g.models.sort((a,b)=>b.passRate-a.passRate).map(m=>
+       `<li><strong>${esc(m.alias)}</strong> — ${esc(m.model_id||'')} · <span class="rate ${rateCls(m.passRate)}">${m.passRate}%</span> (${m.pass}/${m.n})</li>`).join('')}</ul>
+     <p class="spec" style="margin:6px 0 0">${esc(g.label)}</p></div>`).join('')||'<div class="empty">нет данных</div>';
+}
+function renderRuns(){
+  const t=document.getElementById('runsTable');
+  const rows=[...RUNS].sort((a,b)=>(b.started||b.id).localeCompare(a.started||a.id));
+  t.innerHTML='<thead><tr><th>прогон</th><th>метка</th><th>начат</th><th class="num">моделей</th><th class="num">задач</th><th class="num">pass</th><th></th></tr></thead><tbody>'+
+    rows.map(r=>{
+      const date=(r.started||'').slice(0,16).replace('T',' ');
+      return `<tr><td>${esc(r.id)}</td><td>${esc(r.label)}</td><td>${esc(date)}</td>
+        <td class="num">${r.models.length}</td><td class="num">${r.tasks.length}</td>
+        <td class="num"><span class="rate ${rateCls(pct(r.pass,r.total))}">${r.pass}/${r.total}</span></td>
+        <td><button data-r="${esc(r.id)}">открыть</button></td></tr>`;
+    }).join('')+'</tbody>';
+  t.querySelectorAll('button[data-r]').forEach(b=>b.onclick=()=>{
+    state.mode='run'; state.runId=b.dataset.r;
+    document.getElementById('mode').value='run';
+    const run=runById[state.runId];
+    state.selected=new Set(run.models.map(m=>m.alias));
+    document.getElementById('runSel').disabled=false;
+    document.getElementById('runSel').value=state.runId;
+    renderAll();
+    window.scrollTo({top:0,behavior:'smooth'});
+  });
+}
+function renderRunSel(){
+  const sel=document.getElementById('runSel');
+  sel.innerHTML=[...RUNS].sort((a,b)=>(b.started||b.id).localeCompare(a.started||a.id))
+    .map(r=>`<option value="${esc(r.id)}">${esc(r.id)} (${r.pass}/${r.total})</option>`).join('');
+  if(state.runId) sel.value=state.runId;
+}
+// url-state: тест извлекает блок между маркерами (bench/viewer/test-url-state.mjs)
+// --- url-state ---
+const SORT_KEYS=CMP_COLS.map(c=>c[0]);
+function stateToHash(){
+  const parts=[];
+  if(state.mode!=='all') parts.push('mode='+state.mode);
+  if(state.mode==='run'&&state.runId) parts.push('run='+encodeURIComponent(state.runId));
+  if(state.selected.size!==aliases.length||aliases.some(a=>!state.selected.has(a)))
+    parts.push('sel='+[...state.selected].map(encodeURIComponent).join(','));
+  if(state.tag) parts.push('tag='+encodeURIComponent(state.tag));
+  if(state.metric!=='pass') parts.push('metric='+state.metric);
+  if(state.search) parts.push('q='+encodeURIComponent(state.search));
+  if(state.sort.key!=='passRate'||state.sort.dir!==-1) parts.push('sort='+state.sort.key+'.'+state.sort.dir);
+  return parts.join('&');
+}
+function syncUrl(){
+  const h=stateToHash();
+  if(h===location.hash.slice(1)) return;
+  try{ history.replaceState(null,'',h?'#'+h:location.pathname+location.search); }
+  catch{ location.hash=h; }
+}
+function applyHash(){
+  const p=new URLSearchParams(location.hash.slice(1));
+  const mode=p.get('mode');
+  state.mode=['all','latest','run'].includes(mode)?mode:'all';
+  const run=p.get('run');
+  state.runId=state.mode==='run'?(run&&runById[run]?run:RUNS[RUNS.length-1].id):null;
+  if(p.has('sel')) state.selected=new Set(p.get('sel').split(',').filter(a=>aliases.includes(a)));
+  else if(state.mode==='run') state.selected=new Set(runById[state.runId].models.map(m=>m.alias));
+  else state.selected=new Set(aliases);
+  const tag=p.get('tag');
+  state.tag=tag&&TASKS.some(t=>t.tags.includes(tag))?tag:null;
+  state.metric=p.get('metric')==='time'?'time':'pass';
+  state.search=p.get('q')||'';
+  const sort=(p.get('sort')||'').split('.');
+  const dir=Number(sort[1]);
+  state.sort=SORT_KEYS.includes(sort[0])&&(dir===1||dir===-1)?{key:sort[0],dir}:{key:'passRate',dir:-1};
+}
+// --- /url-state ---
+function restoreFromUrl(){
+  applyHash();
+  document.getElementById('mode').value=state.mode;
+  document.getElementById('runSel').disabled=state.mode!=='run';
+  document.getElementById('metric').value=state.metric;
+  document.getElementById('search').value=state.search;
+  renderRunSel();
+}
+window.addEventListener('hashchange',()=>{restoreFromUrl();renderAll();});
+function renderAll(){
+  renderSubtitle();renderChips();renderTags();renderKpis();renderCmp();renderBars();renderMatrix();renderHardware();
+  syncUrl();
+}
+document.getElementById('mode').onchange=e=>{
+  state.mode=e.target.value;
+  document.getElementById('runSel').disabled = state.mode!=='run';
+  if(state.mode==='run'&&!state.runId){ state.runId=RUNS[RUNS.length-1].id;
+    document.getElementById('runSel').value=state.runId;
+    state.selected=new Set(runById[state.runId].models.map(m=>m.alias)); }
+  renderAll();
+};
+document.getElementById('runSel').onchange=e=>{
+  state.runId=e.target.value;
+  state.selected=new Set(runById[state.runId].models.map(m=>m.alias));
+  renderAll();
+};
+document.getElementById('metric').onchange=e=>{state.metric=e.target.value;renderMatrix();syncUrl();};
+document.getElementById('search').oninput=e=>{state.search=e.target.value;renderChips();renderAll();};
+document.getElementById('selAll').onclick=()=>{state.selected=new Set(aliases);renderAll();};
+document.getElementById('selNone').onclick=()=>{state.selected=new Set();renderAll();};
+document.getElementById('selInvert').onclick=()=>{
+  state.selected=new Set(aliases.filter(a=>!state.selected.has(a)));renderAll();};
+document.getElementById('detailClose').onclick=()=>{document.getElementById('detailPanel').hidden=true;};
+document.getElementById('share').onclick=async()=>{
+  syncUrl();
+  const btn=document.getElementById('share');
+  let ok=false;
+  try{ await navigator.clipboard.writeText(location.href); ok=true; }
+  catch{
+    const ta=document.createElement('textarea'); ta.value=location.href;
+    document.body.appendChild(ta); ta.select();
+    try{ ok=document.execCommand('copy'); }catch{}
+    ta.remove();
+  }
+  btn.textContent=ok?'скопировано ✓':'не вышло — скопируйте URL вручную';
+  setTimeout(()=>{btn.textContent='поделиться';},1800);
+};
+document.getElementById('footer').textContent =
+  `Собрано ${DATA.generated} из bench/results (${RUNS.length} прогонов, ${RECS.length} повторов) и bench/tasks (${TASKS.length} задач). `+
+  `Сессии-транскрипты не публикуются. Источник: github.com/dream-x/mark2, bench/viewer/generate.py.`;
+restoreFromUrl();renderRuns();renderAll();
+</script>

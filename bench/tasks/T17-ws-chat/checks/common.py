@@ -68,8 +68,9 @@ class Server:
     happens inside, so no server outlives the check.
     """
 
-    def __init__(self, workdir="."):
+    def __init__(self, workdir=".", *, own_process_group=True):
         self.workdir = workdir
+        self.own_process_group = own_process_group
         self.port = None
         self.proc = None
         self.log = None
@@ -100,7 +101,7 @@ class Server:
             stdin=subprocess.DEVNULL,
             stdout=self.log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=self.own_process_group,
         )
         try:
             self._wait_ready()
@@ -134,7 +135,16 @@ class Server:
 
     def __exit__(self, *exc):
         if self.proc is not None:
-            kill_group(self.proc)
+            if self.own_process_group:
+                kill_group(self.proc)
+            else:
+                # The harness owns the group and kills it on interruption.
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
         if self.log is not None:
             self.log.close()
             self.log = None
