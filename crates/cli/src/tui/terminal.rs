@@ -14,7 +14,9 @@
 //!   (задача tokio, чей `JoinHandle` её поймает) терминал не трогает: она
 //!   может быть пережита, а сеанс TUI — нет, если бы hook его свернул.
 //!   Смертельная паника чужого потока до TUI всё равно дойдёт — ядро
-//!   закроет канал событий, цикл выйдет, и восстановит `Drop`;
+//!   закроет канал событий, цикл выйдет, и восстановит `Drop`. Текст такой
+//!   паники не печатается поверх кадра (alternate screen его бы стёр), а
+//!   откладывается и выводится в stderr сразу после восстановления;
 //! * SIGTERM/SIGHUP/SIGINT — их ловит цикл TUI и выходит штатно
 //!   ([`super::run`]).
 //!
@@ -40,6 +42,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Поток, который вошёл в полноэкранный режим: только его паника
 /// восстанавливает терминал из hook'а.
 static OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+/// Паники чужих потоков, случившиеся в полноэкранном режиме: их текст
+/// печатается в stderr после восстановления терминала.
+static DEFERRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Panic hook ставится один раз за процесс.
 static HOOK: Once = Once::new();
@@ -93,6 +99,29 @@ pub fn restore() {
     if let Err(error) = disable_raw_mode() {
         tracing::warn!(%error, "не удалось выключить raw mode");
     }
+    let mut out = panic_out();
+    for message in take_deferred_panics() {
+        let _ = writeln!(out, "{message}");
+    }
+}
+
+/// Забрать отложенные тексты паник чужих потоков.
+fn take_deferred_panics() -> Vec<String> {
+    std::mem::take(
+        &mut *DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// Куда печатать отложенные паники. В тестах — никуда, как и
+/// [`terminal_out`].
+fn panic_out() -> Box<dyn Write> {
+    if cfg!(test) {
+        Box::new(io::sink())
+    } else {
+        Box::new(io::stderr())
+    }
 }
 
 /// Последовательности выхода из полноэкранного режима — в обратном входу
@@ -135,14 +164,23 @@ fn is_owner(id: ThreadId) -> bool {
         == Some(id)
 }
 
-/// Поставить panic hook: восстановить терминал, затем прежний hook.
+/// Поставить panic hook: паника потока TUI (или вне TUI) — восстановить
+/// терминал и отдать прежнему hook'у; паника чужого потока посреди TUI —
+/// отложить её текст до восстановления.
 fn install_panic_hook() {
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if is_owner(thread::current().id()) {
-                restore();
+            let current = thread::current();
+            if is_active() && !is_owner(current.id()) {
+                let name = current.name().unwrap_or("<unnamed>");
+                DEFERRED
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(format!("thread '{name}' {info}"));
+                return;
             }
+            restore();
             previous(info);
         }));
     });
@@ -179,9 +217,23 @@ mod tests {
         // Паника чужого потока (задачу tokio поймает её `JoinHandle`)
         // сеанс TUI не сворачивает.
         mark_active_here();
-        let panicked = std::thread::spawn(|| panic!("паника чужого потока")).join();
+        take_deferred_panics();
+        let panicked = std::thread::Builder::new()
+            .name("чужой".into())
+            .spawn(|| panic!("паника чужого потока"))
+            .unwrap()
+            .join();
         assert!(panicked.is_err());
         assert!(is_active(), "чужая паника не должна сворачивать TUI");
+        // Её текст не рисуется поверх кадра, а ждёт восстановления.
+        let deferred = DEFERRED.lock().unwrap().clone();
+        assert!(
+            deferred
+                .iter()
+                .any(|m| m.starts_with("thread 'чужой' panicked at")
+                    && m.contains("паника чужого потока")),
+            "{deferred:?}"
+        );
 
         // Паника потока, который вошёл в TUI, — восстанавливает.
         let panicked = std::thread::spawn(|| {
@@ -191,6 +243,8 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         assert!(!is_active(), "hook должен был восстановить терминал");
+        // Восстановление напечатало и забрало отложенное.
+        assert!(take_deferred_panics().is_empty());
 
         // Второй раз — ничего не делает и не паникует.
         restore();

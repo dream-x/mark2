@@ -476,6 +476,12 @@ impl App {
             ),
             StopReason::Error => self.notice(NoticeKind::Error, "ход завершён с ошибкой"),
         }
+        if stop_requested && reason != StopReason::Cancelled && !self.queue.is_empty() {
+            self.notice(
+                NoticeKind::Info,
+                "ход закончился раньше прерывания; очередь возвращена в поле ввода",
+            );
+        }
         if reason == StopReason::Cancelled || stop_requested {
             self.return_queue_to_input();
             return Vec::new();
@@ -1294,6 +1300,10 @@ mod tests {
         assert!(!app.interrupting);
         assert!(app.queue.is_empty());
         assert_eq!(app.input.text(), "уточнение");
+        assert!(app.entries.iter().any(|entry| matches!(
+            entry,
+            Entry::Notice { text, .. } if text.contains("очередь возвращена в поле ввода")
+        )));
     }
 
     /// Второй ход после `TurnFinished`: поле снова отправляет сразу.
