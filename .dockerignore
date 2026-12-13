@@ -1,0 +1,6 @@
+target/
+.git/
+bench/results/
+bench/uitest/.venv/
+**/__pycache__/
+.claude/

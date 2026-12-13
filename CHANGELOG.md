@@ -6,6 +6,17 @@
 
 ## 2026-12-13
 
+### 0.2.0 и образ в GitHub Container Registry
+- Версия 0.1.0 → 0.2.0 (TUI, сетевые тулы, тир project бенча и правки по
+  ревью с 0.1.0). `Dockerfile` (сборка на `rust:1.98-slim-bookworm`, рантайм
+  `debian:bookworm-slim` с `bash`, `git`, `ca-certificates`, без root) и
+  workflow `.github/workflows/image.yml`: тег `v*` → `ghcr.io/dream-x/mark2`
+  с тегами версии, `major.minor` и `latest` для linux/amd64 и linux/arm64;
+  тег, не совпадающий с версией в `Cargo.toml`, роняет сборку.
+  ← mark2 ставился только сборкой из исходников; образ даёт запуск одной
+  командой и фиксирует окружение тулов.
+  → `docker run ghcr.io/dream-x/mark2:0.2.0 --version` — `mark2 0.2.0`.
+
 ### Ревью TUI и шимов дуэли: прерывание, модалка, panic hook, прокси подписки
 - TUI: Esc/Ctrl+C, разминувшийся с концом хода (ядро закрыло ход как
   `Completed`, `Interrupt` пропал у простаивающего ядра), больше не

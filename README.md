@@ -55,6 +55,18 @@ llama-server --jinja -m model.gguf --port 8081 &
 
 Окно подтверждения показывает тот же текст, что `y/N` интерактивного режима (одобряемое — целиком, управляющие символы экранированы), длинный вопрос листается ↑↓; первые 0,4 с после его появления клавиши не принимаются — хвост набираемого текста не разрешит тул. Колесо мыши захватывается TUI, выделение текста — с Shift (в iTerm2 — с Option). Логи `RUST_LOG` в TUI пишутся только в перенаправленный stderr: `RUST_LOG=mark2=debug mark2 2>mark2.log`.
 
+### Docker
+
+Образ публикуется в GitHub Container Registry по тегу релиза (`v0.2.0` → `ghcr.io/dream-x/mark2:0.2.0`, `:0.2`, `:latest`; linux/amd64 и linux/arm64). Внутри — `mark2`, `bash` и `git`; модель — снаружи, а `localhost` контейнера — не хост, поэтому сервер на хосте указывается через `host.docker.internal` (в Linux — с `--add-host=host.docker.internal:host-gateway`):
+
+```sh
+docker run --rm -it -v "$PWD:/work" ghcr.io/dream-x/mark2 \
+  -p --yolo --base-url http://host.docker.internal:11434/v1 --model qwen3.5:9b \
+  "Create a file hello.txt with content exactly: mark2 works"
+```
+
+Без задачи и с `-it` открывается TUI. Конфиг — `-v ~/.config/mark2:/home/mark2/.config/mark2:ro`, сессии — `-v ~/.mark2:/home/mark2/.mark2`.
+
 ## Конфиг
 
 Слои по возрастанию приоритета: `~/.config/mark2/config.toml` → ближайший `./.mark2.toml` (поиск от cwd вверх, но не выше `$HOME`; вне `$HOME` — только в самом cwd) → флаги CLI. Тем же обходом, каждый по своему ближайшему, ищутся `AGENTS.md` проекта (уходит в конец системного промпта секцией `# Project instructions`) и память `.mark2.memory.md`.
