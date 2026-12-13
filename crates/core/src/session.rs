@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::event::StopReason;
-use crate::message::Message;
+use crate::message::{ContentBlock, Message, Role};
 
 /// Размер буфера писателя: строки сессии мелкие, а `flush` и так делается
 /// после каждого завершённого хода.
@@ -197,6 +197,9 @@ pub enum SessionItem {
         /// Оценка занятости контекста после компакции.
         tokens_after: u64,
     },
+    /// История очищена ([`crate::Op::Clear`]): resume берёт сообщения только
+    /// после последнего такого маркера.
+    Cleared,
 }
 
 impl SessionItem {
@@ -278,6 +281,154 @@ pub struct LoadedSession {
     pub skipped: usize,
 }
 
+/// Текст результата тул-колла, оборванного концом сессии (процесс убит
+/// посреди раунда тулов): чем кончился вызов — неизвестно.
+pub const UNFINISHED_TOOL_RESULT: &str = "The session ended before this tool finished; its result is unknown. Check the state before relying on it.";
+
+/// История для resume: сообщения сессии в том виде, в каком они были у
+/// агента в конце записи.
+///
+/// Журнал append-only, поэтому история восстанавливается проигрыванием:
+///
+/// * [`SessionItem::Compacted`] скрывает от модели всё, что было до него, —
+///   как компакция в памяти; серия скрытых сообщений сразу за маркером —
+///   **копии** уже проигранных (так их пишет компакция) и пропускается; следом
+///   идёт саммари;
+/// * [`SessionItem::Cleared`] начинает историю заново;
+/// * тул-коллы без результата (процесс убит посреди раунда) получают
+///   ошибку [`UNFINISHED_TOOL_RESULT`]: провайдеры отвергают историю, где
+///   у `tool_use` нет ответа.
+pub fn resume_history(session: &LoadedSession) -> Vec<Message> {
+    let mut history: Vec<Message> = Vec::new();
+    let mut after_compaction = false;
+    for SessionLine { item, .. } in &session.lines {
+        let copy = after_compaction
+            && matches!(item, SessionItem::Message { message } if !message.is_agent_visible());
+        after_compaction = copy || matches!(item, SessionItem::Compacted { .. });
+        if copy {
+            continue;
+        }
+        match item {
+            SessionItem::Message { message } => history.push(message.clone()),
+            SessionItem::Compacted { .. } => {
+                for message in &mut history {
+                    message.metadata.agent_visible = false;
+                }
+            }
+            SessionItem::Cleared => history.clear(),
+            SessionItem::Meta { .. }
+            | SessionItem::TurnStarted { .. }
+            | SessionItem::TurnFinished { .. } => {}
+        }
+    }
+    close_unfinished_tool_calls(&mut history);
+    history
+}
+
+/// Дописать ошибку каждому `tool_use`, у которого в следующем сообщении нет
+/// результата.
+fn close_unfinished_tool_calls(history: &mut Vec<Message>) {
+    let mut index = 0;
+    while index < history.len() {
+        let message = &history[index];
+        if message.role != Role::Assistant || !message.has_tool_uses() {
+            index += 1;
+            continue;
+        }
+        let metadata = message.metadata;
+        let ids: Vec<String> = message.tool_uses().map(|(id, ..)| id.to_string()).collect();
+        let answered: Vec<String> = history
+            .get(index + 1)
+            .filter(|next| next.role == Role::Tool)
+            .map(|next| {
+                next.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<ContentBlock> = ids
+            .iter()
+            .filter(|id| !answered.contains(id))
+            .map(|id| ContentBlock::tool_error(id.as_str(), UNFINISHED_TOOL_RESULT))
+            .collect();
+        if !missing.is_empty() {
+            match history.get_mut(index + 1) {
+                Some(next) if next.role == Role::Tool => next.content.extend(missing),
+                _ => history.insert(index + 1, Message::tool(missing).with_metadata(metadata)),
+            }
+        }
+        index += 1;
+    }
+}
+
+/// Последняя сессия, начатая в `cwd`: по дате директорий и метке времени
+/// в имени файла, от новых к старым; совпадение — по `cwd` в шапке.
+/// Нечитаемые файлы и чужие директории пропускаются.
+pub fn find_latest(base_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.to_string_lossy();
+    for year in sorted_desc(base_dir, |name| name.len() == 4) {
+        for month in sorted_desc(&year, |name| name.len() == 2) {
+            for day in sorted_desc(&month, |name| name.len() == 2) {
+                let mut files: Vec<(u64, PathBuf)> = std::fs::read_dir(&day)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                    .filter_map(|path| {
+                        let stem = path.file_stem()?.to_str()?;
+                        let ts = stem.split('-').next()?.parse().ok()?;
+                        Some((ts, path))
+                    })
+                    .collect();
+                files.sort_by(|a, b| b.cmp(a));
+                for (_, path) in files {
+                    if session_cwd(&path).as_deref() == Some(cwd.as_ref()) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Поддиректории с числовыми именами нужной длины, от больших к меньшим.
+fn sorted_desc(dir: &Path, name_ok: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name_ok(name) && name.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    dirs.sort_by(|a, b| b.cmp(a));
+    dirs
+}
+
+/// `cwd` из шапки (первой строки) файла сессии.
+fn session_cwd(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut first = String::new();
+    std::io::BufReader::new(file).read_line(&mut first).ok()?;
+    match serde_json::from_str::<SessionLine>(&first).ok()?.item {
+        SessionItem::Meta { cwd, .. } => Some(cwd),
+        _ => None,
+    }
+}
+
 /// Директория сессий по умолчанию: `~/.mark2/sessions`.
 pub fn default_base_dir() -> SessionResult<PathBuf> {
     let home = dirs::home_dir().ok_or(SessionError::NoHomeDir)?;
@@ -356,6 +507,27 @@ impl SessionRecorder {
             path.clone(),
         ));
 
+        Ok(Self { path, tx, writer })
+    }
+
+    /// Продолжить запись в существующую сессию (resume): файл открывается
+    /// на дозапись, шапка не пишется — она уже первая строка.
+    pub async fn append(path: &Path) -> SessionResult<Self> {
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .await
+            .map_err(|source| SessionError::OpenFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let path = path.to_path_buf();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_loop(
+            BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
+            rx,
+            path.clone(),
+        ));
         Ok(Self { path, tx, writer })
     }
 
@@ -539,6 +711,7 @@ mod tests {
                 tokens_before: 12_000,
                 tokens_after: 3_400,
             },
+            SessionItem::Cleared,
             SessionItem::turn_finished("turn_1", StopReason::Completed),
         ]
     }
@@ -836,6 +1009,7 @@ mod tests {
         assert_eq!(
             tags,
             [
+                "cleared",
                 "compacted",
                 "message",
                 "meta",
@@ -849,5 +1023,144 @@ mod tests {
     fn default_base_dir_points_at_dot_mark2_sessions() {
         let path = default_base_dir().unwrap();
         assert!(path.ends_with(".mark2/sessions"), "{}", path.display());
+    }
+
+    fn lines(items: Vec<SessionItem>) -> LoadedSession {
+        LoadedSession {
+            lines: items.into_iter().map(SessionLine::now).collect(),
+            skipped: 0,
+        }
+    }
+
+    /// Компакция проигрывается как в памяти: старое скрыто от модели,
+    /// копии за маркером не задваиваются, саммари видно.
+    #[test]
+    fn resume_replays_compaction_without_duplicating_copies() {
+        let summary =
+            Message::assistant("саммари").with_metadata(MessageMetadata::hidden_from_user());
+        let history = resume_history(&lines(vec![
+            SessionItem::from(meta()),
+            SessionItem::message(Message::user("q1")),
+            SessionItem::message(Message::assistant("a1")),
+            SessionItem::Compacted {
+                tokens_before: 10,
+                tokens_after: 2,
+            },
+            SessionItem::message(Message::user("q1").with_agent_visible(false)),
+            SessionItem::message(Message::assistant("a1").with_agent_visible(false)),
+            SessionItem::message(summary.clone()),
+            SessionItem::message(Message::user("q2")),
+        ]));
+        assert_eq!(
+            history,
+            [
+                Message::user("q1").with_agent_visible(false),
+                Message::assistant("a1").with_agent_visible(false),
+                summary,
+                Message::user("q2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_starts_over_after_cleared() {
+        let history = resume_history(&lines(vec![
+            SessionItem::message(Message::user("старое")),
+            SessionItem::Cleared,
+            SessionItem::message(Message::user("новое")),
+        ]));
+        assert_eq!(history, [Message::user("новое")]);
+    }
+
+    /// Процесс убит посреди раунда тулов: у вызова без результата появляется
+    /// ошибка, у отвеченного — нет.
+    #[test]
+    fn resume_closes_tool_calls_left_without_results() {
+        let call = |ids: &[&str]| {
+            Message::new(
+                Role::Assistant,
+                ids.iter()
+                    .map(|id| ContentBlock::tool_use(*id, "bash", json!({"command": "ls"})))
+                    .collect(),
+            )
+        };
+        let history = resume_history(&lines(vec![
+            SessionItem::message(Message::user("q")),
+            SessionItem::message(call(&["c1", "c2"])),
+            SessionItem::message(Message::tool(vec![ContentBlock::tool_result("c1", "ok")])),
+            SessionItem::message(call(&["c3"])),
+        ]));
+        assert_eq!(history.len(), 5);
+        assert_eq!(
+            history[2].content,
+            [
+                ContentBlock::tool_result("c1", "ok"),
+                ContentBlock::tool_error("c2", UNFINISHED_TOOL_RESULT),
+            ]
+        );
+        assert_eq!(
+            history[4],
+            Message::tool(vec![ContentBlock::tool_error("c3", UNFINISHED_TOOL_RESULT)])
+        );
+    }
+
+    /// Последняя сессия ищется по `cwd` из шапки, от новых к старым.
+    #[tokio::test]
+    async fn find_latest_picks_the_newest_session_of_this_cwd() {
+        let dir = TempDir::new();
+        let write = |day: &str, name: &str, cwd: &str| {
+            let path = dir.path().join(day);
+            std::fs::create_dir_all(&path).unwrap();
+            let meta = SessionMeta::new(cwd, "m", "p");
+            let line = encode_line(&SessionLine::now(meta.into())).unwrap();
+            std::fs::write(path.join(name), line).unwrap();
+            path.join(name)
+        };
+        write("2026/11/30", "100-a.jsonl", "/work");
+        let newest_here = write("2026/12/01", "200-b.jsonl", "/work");
+        write("2026/12/01", "300-c.jsonl", "/elsewhere");
+        write("2026/12/01", "50-d.jsonl", "/work");
+        std::fs::write(dir.path().join("2026/12/01/999-x.jsonl"), "битая шапка\n").unwrap();
+
+        assert_eq!(
+            find_latest(dir.path(), Path::new("/work")),
+            Some(newest_here)
+        );
+        assert_eq!(find_latest(dir.path(), Path::new("/nowhere")), None);
+        assert_eq!(
+            find_latest(&dir.path().join("нет"), Path::new("/work")),
+            None
+        );
+    }
+
+    /// Дозапись: шапка не повторяется, новые строки идут в конец.
+    #[tokio::test]
+    async fn append_continues_an_existing_session() {
+        let dir = TempDir::new();
+        let recorder = SessionRecorder::create(dir.path(), meta()).await.unwrap();
+        let path = recorder.path().to_path_buf();
+        recorder.record(SessionItem::message(Message::user("раз")));
+        recorder.close().await;
+
+        let recorder = SessionRecorder::append(&path).await.unwrap();
+        recorder.record(SessionItem::message(Message::user("два")));
+        recorder.close().await;
+
+        let loaded = load_session(&path).await.unwrap();
+        let metas = loaded
+            .lines
+            .iter()
+            .filter(|line| matches!(line.item, SessionItem::Meta { .. }))
+            .count();
+        assert_eq!(metas, 1);
+        assert_eq!(
+            resume_history(&loaded),
+            [Message::user("раз"), Message::user("два")]
+        );
+        assert!(
+            SessionRecorder::append(&dir.path().join("нет.jsonl"))
+                .await
+                .is_err()
+        );
     }
 }

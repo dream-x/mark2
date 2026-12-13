@@ -34,8 +34,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, ValueEnum};
 use mark2_core::config::SEARXNG_URL_ENV;
+use mark2_core::message::Message;
 use mark2_core::provider::Provider;
-use mark2_core::session::{SessionMeta, SessionRecorder, default_base_dir};
+use mark2_core::session::{
+    SessionItem, SessionMeta, SessionRecorder, default_base_dir, find_latest, load_session,
+    resume_history,
+};
 use mark2_core::tools::{EditStrategy, ToolRegistry};
 use mark2_core::{
     Agent, AgentConfig, AgentSettings, Config, Memory, ModelSettings, Op, PermissionPolicy,
@@ -114,6 +118,15 @@ pub struct Args {
     /// Нужен терминал: stdin и stdout — TTY.
     #[arg(long, conflicts_with = "print")]
     pub tui: bool,
+
+    /// Продолжить разговор из файла сессии (JSONL): модель получает его
+    /// историю, новые ходы дописываются в тот же файл.
+    #[arg(long, value_name = "FILE")]
+    pub resume: Option<PathBuf>,
+
+    /// Продолжить последнюю сессию, начатую в рабочей директории.
+    #[arg(long = "continue", conflicts_with = "resume")]
+    pub continue_session: bool,
 }
 
 /// Чем работает запуск.
@@ -394,6 +407,11 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
         },
     );
 
+    let resumed = match args.resume_path(&cwd)? {
+        Some(path) => Some(resume(&path, &cwd).await?),
+        None => None,
+    };
+
     let registry = tool_registry(
         settings.edit_strategy,
         config.agent.arg_coercion.unwrap_or(true),
@@ -415,7 +433,39 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
     }
     // Служебные строки для ленты TUI: там stderr не виден.
     let mut notes = Vec::new();
-    if !args.no_session {
+    let mut history = Vec::new();
+    if let Some(resumed) = resumed {
+        for note in &resumed.notes {
+            match mode {
+                Mode::Tui => notes.push((tui::NoticeKind::Warning, note.clone())),
+                _ => eprintln!("{}", render::warning_line(note, opts)),
+            }
+        }
+        let line = format!(
+            "продолжаю сессию {} ({} {})",
+            tui::display_path(&resumed.path),
+            resumed.history.len(),
+            messages_word(resumed.history.len())
+        );
+        match mode {
+            Mode::Tui => notes.push((tui::NoticeKind::Info, line)),
+            _ => eprintln!("{}", render::note_line(&line, opts)),
+        }
+        agent = agent.with_history(resumed.history.clone());
+        history = resumed.history;
+        if !args.no_session {
+            match SessionRecorder::append(&resumed.path).await {
+                Ok(recorder) => agent = agent.with_recorder(recorder),
+                Err(error) if mode == Mode::Tui => {
+                    notes.push((
+                        tui::NoticeKind::Warning,
+                        no_session_note(&error.to_string()),
+                    ));
+                }
+                Err(error) => warn_no_session(&error.to_string(), opts),
+            }
+        }
+    } else if !args.no_session {
         match open_session(session_meta(&cwd, &model, agent.memory())).await {
             Ok(recorder) => {
                 tracing::debug!(path = %recorder.path().display(), "сессия пишется");
@@ -443,6 +493,7 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
                 show_thinking: args.show_thinking,
                 prompt,
                 notes,
+                history,
             };
             let outcome = tui::run(&handle, &mut events, options).await;
             // Выход посреди хода — ход гасится, а не дорабатывает вслепую.
@@ -548,6 +599,81 @@ fn session_meta(cwd: &Path, model: &str, memory: Option<&Memory>) -> SessionMeta
             memory.injected_bytes() as u64,
         ),
         None => meta,
+    }
+}
+
+/// Разговор, продолженный из сессии.
+#[derive(Debug)]
+struct Resumed {
+    /// Файл сессии — в него же пишутся новые ходы.
+    path: PathBuf,
+    /// История для агента ([`resume_history`]).
+    history: Vec<Message>,
+    /// Предупреждения: битые строки, другая рабочая директория.
+    notes: Vec<String>,
+}
+
+impl Args {
+    /// Какую сессию продолжить: `--resume FILE` как есть, `--continue` —
+    /// последнюю в `cwd`; не нашлась — ошибка запуска, а не молча новый
+    /// разговор.
+    fn resume_path(&self, cwd: &Path) -> Result<Option<PathBuf>> {
+        if let Some(path) = &self.resume {
+            return Ok(Some(path.clone()));
+        }
+        if !self.continue_session {
+            return Ok(None);
+        }
+        let base_dir = default_base_dir()?;
+        match find_latest(&base_dir, cwd) {
+            Some(path) => Ok(Some(path)),
+            None => bail!(
+                "--continue: в {} нет сессий, начатых в {}",
+                base_dir.display(),
+                cwd.display()
+            ),
+        }
+    }
+}
+
+/// Прочитать сессию для продолжения.
+async fn resume(path: &Path, cwd: &Path) -> Result<Resumed> {
+    let loaded = load_session(path)
+        .await
+        .with_context(|| format!("--resume: не удалось прочитать {}", path.display()))?;
+    let mut notes = Vec::new();
+    if loaded.skipped > 0 {
+        notes.push(format!(
+            "в сессии пропущено повреждённых строк: {}",
+            loaded.skipped
+        ));
+    }
+    let started_in = loaded.lines.iter().find_map(|line| match &line.item {
+        SessionItem::Meta { cwd, .. } => Some(cwd.clone()),
+        _ => None,
+    });
+    match started_in {
+        None => bail!("--resume: {} — не сессия mark2 (нет шапки)", path.display()),
+        Some(started_in) if Path::new(&started_in) != cwd => notes.push(format!(
+            "сессия начата в {started_in}, а рабочая директория сейчас {}: пути в истории могут не совпасть",
+            cwd.display()
+        )),
+        Some(_) => {}
+    }
+    Ok(Resumed {
+        path: path.to_path_buf(),
+        history: resume_history(&loaded),
+        notes,
+    })
+}
+
+/// «сообщение» в нужном числе.
+fn messages_word(count: usize) -> &'static str {
+    match (count % 10, count % 100) {
+        (_, 11..=14) => "сообщений",
+        (1, _) => "сообщение",
+        (2..=4, _) => "сообщения",
+        _ => "сообщений",
     }
 }
 
@@ -1180,5 +1306,67 @@ mod tests {
         assert!(help.contains("--tui"), "{help}");
         assert!(help.contains("TUI"), "{help}");
         assert!(!Args::command().get_version().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn resume_and_continue_flags_exclude_each_other() {
+        let args = parse(&["mark2", "--resume", "/tmp/s.jsonl"]);
+        assert_eq!(args.resume, Some(PathBuf::from("/tmp/s.jsonl")));
+        assert!(!args.continue_session);
+        assert!(parse(&["mark2", "--continue", "-p", "дальше"]).continue_session);
+        assert!(Args::try_parse_and_validate(["mark2", "--continue", "--resume", "x"]).is_err());
+        assert_eq!(
+            args.resume_path(Path::new("/w")).unwrap(),
+            Some(PathBuf::from("/tmp/s.jsonl"))
+        );
+        assert_eq!(
+            parse(&["mark2", "x"]).resume_path(Path::new("/w")).unwrap(),
+            None
+        );
+    }
+
+    /// Продолжение: история из сессии, предупреждение о другой директории;
+    /// файл без шапки — не сессия.
+    #[tokio::test]
+    async fn resume_reads_the_history_and_checks_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = SessionRecorder::create(
+            dir.path(),
+            SessionMeta::new("/elsewhere", "m", PROVIDER_NAME),
+        )
+        .await
+        .unwrap();
+        let path = recorder.path().to_path_buf();
+        recorder.record(SessionItem::message(Message::user("вопрос")));
+        recorder.record(SessionItem::message(Message::assistant("ответ")));
+        recorder.close().await;
+
+        let resumed = resume(&path, Path::new("/elsewhere")).await.unwrap();
+        assert_eq!(
+            resumed.history,
+            [Message::user("вопрос"), Message::assistant("ответ")]
+        );
+        assert!(resumed.notes.is_empty(), "{:?}", resumed.notes);
+
+        let moved = resume(&path, Path::new("/work")).await.unwrap();
+        assert!(moved.notes[0].contains("/elsewhere"), "{:?}", moved.notes);
+
+        let headless = dir.path().join("x.jsonl");
+        std::fs::write(&headless, "").unwrap();
+        let error = resume(&headless, Path::new("/work")).await.unwrap_err();
+        assert!(error.to_string().contains("не сессия"), "{error}");
+        assert!(
+            resume(&dir.path().join("нет.jsonl"), Path::new("/w"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn message_counts_agree_in_number() {
+        assert_eq!(messages_word(1), "сообщение");
+        assert_eq!(messages_word(3), "сообщения");
+        assert_eq!(messages_word(11), "сообщений");
+        assert_eq!(messages_word(25), "сообщений");
     }
 }

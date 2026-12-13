@@ -20,10 +20,12 @@
 //! Клавиши: Enter — отправить; Alt+Enter или Ctrl+J — перевод строки;
 //! Esc или Ctrl+C во время хода — [`Op::Interrupt`]; Ctrl+C на пустом поле
 //! вне хода, Ctrl+C дважды подряд или Ctrl+D на пустом поле — выход;
-//! PgUp/PgDn и колесо — лента (у хвоста лента снова следует за стримом);
-//! Ctrl+T — показать/скрыть рассуждения. В модалке подтверждения: `y` —
-//! разрешить, `n`/Esc — запретить, Ctrl+C — прервать ход, ↑↓/PgUp/PgDn —
-//! листать длинный вопрос.
+//! ↑↓ с крайней строки ввода — история отправленного; PgUp/PgDn и колесо
+//! — лента (у хвоста лента снова следует за стримом); Ctrl+T —
+//! показать/скрыть рассуждения. В модалке подтверждения: `y` — разрешить,
+//! `n`/Esc — запретить, Ctrl+C — прервать ход, ↑↓/PgUp/PgDn — листать
+//! длинный вопрос. Слэш-команды (`/compact`, `/clear`, `/help`, `/quit`) —
+//! [`app::Command`].
 //!
 //! Многоходовость: цикл ядра ([`mark2_core::Agent::spawn`]) после
 //! `TurnFinished` ждёт следующий [`Op::UserInput`], история копится. Ввод
@@ -47,7 +49,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{Event as TermEvent, EventStream, KeyEventKind, MouseEventKind};
 use futures::StreamExt;
-use mark2_core::message::Usage;
+use mark2_core::message::{Message, Usage};
 use mark2_core::{AgentHandle, Event};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -77,6 +79,9 @@ pub struct Options {
     pub prompt: Option<String>,
     /// Служебные строки в начало ленты (куда пишется сессия и т.п.).
     pub notes: Vec<(NoticeKind, String)>,
+    /// Разговор, продолженный из сессии (`--resume`/`--continue`): в ленту
+    /// до служебных строк.
+    pub history: Vec<Message>,
 }
 
 /// Итог сессии TUI — для строки в stderr после выхода.
@@ -111,6 +116,7 @@ pub async fn run(
     options: Options,
 ) -> Result<Outcome> {
     let mut app = App::new(options.model, options.cwd, options.show_thinking);
+    app.restore(&options.history);
     for (kind, text) in options.notes {
         app.notice(kind, text);
     }
@@ -181,7 +187,7 @@ async fn event_loop(
                 Some(Err(error)) => return Err(error).context("не удалось прочитать терминал"),
                 None => vec![Effect::Quit],
             },
-            _ = tick.tick(), if app.busy => {
+            _ = tick.tick(), if app.engaged() => {
                 app.on_tick();
                 Vec::new()
             }

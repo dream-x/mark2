@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use mark2_core::message::Usage;
+use mark2_core::message::{ContentBlock, Message, Role, Usage};
 use mark2_core::{Event, Op, StopReason};
 use serde_json::Value;
 
 use super::input::InputBuffer;
+use super::ui::FeedCache;
 use crate::print::accumulate;
 use crate::render::{self, RenderOptions};
 
@@ -37,6 +38,50 @@ pub const APPROVAL_GUARD: Duration = Duration::from_millis(400);
 
 /// На сколько строк прокручивает ленту колесо мыши.
 const WHEEL_ROWS: usize = 3;
+
+/// Сколько последних сообщений помнит история ввода (↑↓).
+const HISTORY_LIMIT: usize = 500;
+
+/// Справка по слэш-командам (`/help`).
+pub const COMMANDS_HELP: &str = "команды: /compact — сжать историю · /clear — новый разговор \
+                                 (лента и контекст модели с нуля) · /help — эта справка · \
+                                 /quit — выход";
+
+/// Слэш-команда поля ввода.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// `/compact` — [`Op::Compact`].
+    Compact,
+    /// `/clear` — [`Op::Clear`].
+    Clear,
+    /// `/help`.
+    Help,
+    /// `/quit`, `/exit`.
+    Quit,
+    /// `/что-то` без такой команды.
+    Unknown(String),
+}
+
+impl Command {
+    /// Разобрать ввод как команду. Командой считается первое слово с `/` в
+    /// начале и без второго `/`: `/etc/hosts — что это?` уходит модели
+    /// текстом, а опечатка `/compcat` — нет.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let word = text.split_whitespace().next()?;
+        let name = word.strip_prefix('/')?;
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some(match name {
+            "compact" => Self::Compact,
+            "clear" => Self::Clear,
+            "help" | "?" => Self::Help,
+            "quit" | "exit" => Self::Quit,
+            _ => Self::Unknown(word.to_string()),
+        })
+    }
+}
 
 /// Что сделать снаружи автомата.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +195,17 @@ pub struct App {
     pub approval_scroll: usize,
     /// Идёт ли ход (с момента отправки ввода до `TurnFinished`).
     pub busy: bool,
+    /// Идёт ручная компакция (`/compact`): с отправки [`Op::Compact`] до
+    /// её исхода — `Compacted`, `Error` или `Warning`.
+    pub compacting: bool,
+    /// Отправленные сообщения для ↑↓, старые первыми.
+    pub history: Vec<String>,
+    /// Какое сообщение истории сейчас в поле; `None` — своё, набранное.
+    history_pos: Option<usize>,
+    /// Набранное до входа в историю — вернётся, когда ↓ выйдет из неё.
+    history_draft: String,
+    /// Кэш перенесённых строк ленты (заполняет отрисовка).
+    pub feed: FeedCache,
     /// Прерывание отправлено, ядро ещё не закрыло ход.
     pub interrupting: bool,
     /// Показывать рассуждения (Ctrl+T, `--show-thinking`).
@@ -204,6 +260,11 @@ impl App {
             approvals: VecDeque::new(),
             approval_scroll: 0,
             busy: false,
+            compacting: false,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
+            feed: FeedCache::default(),
             interrupting: false,
             show_thinking,
             turn_usage: Usage::default(),
@@ -232,14 +293,181 @@ impl App {
         });
     }
 
+    /// Ядро занято: идёт ход или ручная компакция.
+    pub fn engaged(&self) -> bool {
+        self.busy || self.compacting
+    }
+
+    /// Показать разговор, продолженный из сессии (`--resume`/`--continue`):
+    /// видимые человеку сообщения — в ленту теми же записями, что и вживую,
+    /// его сообщения — в историю ввода.
+    pub fn restore(&mut self, messages: &[Message]) {
+        for message in messages.iter().filter(|message| message.is_user_visible()) {
+            match message.role {
+                Role::User => {
+                    let text = message.text();
+                    if !text.trim().is_empty() {
+                        self.remember(&text);
+                        self.close_stream();
+                        self.entries.push(Entry::User(text));
+                    }
+                }
+                Role::Assistant => {
+                    let text = message.text();
+                    if !text.trim().is_empty() {
+                        self.close_stream();
+                        self.entries.push(Entry::Assistant(text));
+                    }
+                    for (id, name, input) in message.tool_uses() {
+                        self.start_tool(id.to_string(), name, input.clone());
+                    }
+                }
+                Role::Tool => {
+                    for block in &message.content {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        } = block
+                        {
+                            self.finish_tool(tool_use_id.clone(), content.clone(), *is_error);
+                        }
+                    }
+                }
+                Role::System => {}
+            }
+        }
+        // Локальные сервера повторяют id вызовов между сообщениями: старые
+        // строки ленты не должны подхватить вывод новых вызовов.
+        self.tools.clear();
+        self.calls.clear();
+        self.close_stream();
+        self.message_start = self.entries.len();
+    }
+
+    /// Запомнить отправленное для ↑↓ (подряд одинаковые — один раз).
+    fn remember(&mut self, text: &str) {
+        self.history_pos = None;
+        self.history_draft.clear();
+        if self.history.last().map(String::as_str) != Some(text) {
+            self.history.push(text.to_string());
+        }
+        if self.history.len() > HISTORY_LIMIT {
+            let excess = self.history.len() - HISTORY_LIMIT;
+            self.history.drain(..excess);
+        }
+    }
+
+    /// ↑ с первой строки поля: предыдущее сообщение истории. `false` —
+    /// истории нет, клавиша достаётся ленте.
+    fn history_prev(&mut self) -> bool {
+        let pos = match self.history_pos {
+            _ if self.history.is_empty() => return false,
+            None => {
+                self.history_draft = self.input.text().to_string();
+                self.history.len() - 1
+            }
+            Some(pos) => pos.saturating_sub(1),
+        };
+        self.history_pos = Some(pos);
+        self.input.set(self.history[pos].clone());
+        true
+    }
+
+    /// ↓ с последней строки поля: следующее сообщение истории, а за самым
+    /// новым — набранное до входа в историю. `false` — мы не в истории.
+    fn history_next(&mut self) -> bool {
+        let Some(pos) = self.history_pos else {
+            return false;
+        };
+        if pos + 1 < self.history.len() {
+            self.history_pos = Some(pos + 1);
+            self.input.set(self.history[pos + 1].clone());
+        } else {
+            self.history_pos = None;
+            self.input.set(std::mem::take(&mut self.history_draft));
+        }
+        true
+    }
+
+    /// Enter: слэш-команда или сообщение.
+    fn on_enter(&mut self) -> Vec<Effect> {
+        if self.input.text().trim().is_empty() {
+            return Vec::new();
+        }
+        let text = self.input.take();
+        match Command::parse(&text) {
+            Some(command) => {
+                self.remember(&text);
+                self.run_command(command)
+            }
+            None => self.submit_text(text),
+        }
+    }
+
+    /// Исполнить слэш-команду.
+    pub fn run_command(&mut self, command: Command) -> Vec<Effect> {
+        match command {
+            Command::Help => self.notice(NoticeKind::Info, COMMANDS_HELP),
+            Command::Quit => return vec![Effect::Quit],
+            Command::Unknown(word) => self.notice(
+                NoticeKind::Warning,
+                format!("нет команды {word}; /help — список"),
+            ),
+            Command::Compact | Command::Clear if self.engaged() => self.notice(
+                NoticeKind::Warning,
+                "команда работает между ходами: дождись конца хода или прерви его (Esc)",
+            ),
+            Command::Compact => {
+                self.compacting = true;
+                self.interrupting = false;
+                self.notice(NoticeKind::Info, "сжимаю историю…");
+                return vec![Effect::Submit(Op::Compact)];
+            }
+            Command::Clear => return vec![Effect::Submit(Op::Clear)],
+        }
+        Vec::new()
+    }
+
+    /// Исход ручной компакции: снять «сжимаю…» и, как после хода, отправить
+    /// очередь (или вернуть её в поле, если человек нажал «стоп»).
+    fn finish_compaction(&mut self) -> Vec<Effect> {
+        self.compacting = false;
+        if std::mem::take(&mut self.interrupting) {
+            self.return_queue_to_input();
+            return Vec::new();
+        }
+        match self.queue.pop_front() {
+            Some(next) => self.start_turn(next),
+            None => Vec::new(),
+        }
+    }
+
+    /// Новый разговор: лента с нуля, как и контекст модели.
+    fn on_cleared(&mut self) {
+        self.entries.clear();
+        self.tools.clear();
+        self.calls.clear();
+        self.stream_open = false;
+        self.message_start = 0;
+        self.scroll = None;
+        self.turn_usage = Usage::default();
+        self.turn_coerced = 0;
+        self.turn_has_usage = false;
+        self.notice(
+            NoticeKind::Info,
+            "история очищена — модель начинает разговор с чистого листа",
+        );
+    }
+
     /// Отправить ввод: вне хода — сразу ядру, во время хода — в очередь.
     ///
     /// # Ввод посреди хода
     ///
     /// Ядро такой [`Op::UserInput`] не теряет: кладёт в свой буфер и
-    /// запускает отдельным ходом после текущего. Но буфер ядра невидим и
-    /// неотзываем: `Op::Interrupt` его не чистит, и Esc «остановись» тут же
-    /// запустил бы отложенное. Поэтому очередь живёт здесь (steering-lite):
+    /// запускает отдельным ходом после текущего, а прерывание буфер
+    /// сбрасывает. Но буфер ядра невидим и неотзываем: сброшенное пропало бы
+    /// вместе с набранным текстом. Поэтому очередь живёт здесь (steering-lite):
     /// она видна над полем ввода, после `TurnFinished` первый элемент уходит
     /// ядру новым ходом, а после прерывания очередь целиком возвращается в
     /// поле ввода — прерывание значит «стоп», и решать, отправлять ли, снова
@@ -248,7 +476,8 @@ impl App {
         if text.trim().is_empty() {
             return Vec::new();
         }
-        if self.busy {
+        self.remember(&text);
+        if self.engaged() {
             self.queue.push_back(text);
             return Vec::new();
         }
@@ -342,14 +571,27 @@ impl App {
                     NoticeKind::Info,
                     render::compaction_line(tokens_before, tokens_after, plain()),
                 );
+                return self.compaction_outcome();
             }
+            Event::Cleared => self.on_cleared(),
             Event::TurnFinished { reason } => return self.finish_turn(reason),
             Event::Error { message } => {
                 self.notice(NoticeKind::Error, render::error_line(&message, plain()));
+                return self.compaction_outcome();
             }
             Event::Warning { message } => {
                 self.notice(NoticeKind::Warning, render::warning_line(&message, plain()));
+                return self.compaction_outcome();
             }
+        }
+        Vec::new()
+    }
+
+    /// `Compacted`, `Error` или `Warning` вне хода во время `/compact` —
+    /// это её исход: другой работы у ядра между ходами нет.
+    fn compaction_outcome(&mut self) -> Vec<Effect> {
+        if self.compacting && !self.busy {
+            return self.finish_compaction();
         }
         Vec::new()
     }
@@ -570,13 +812,7 @@ impl App {
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.input.insert_char('\n');
             }
-            KeyCode::Enter => {
-                if self.input.text().trim().is_empty() {
-                    return Vec::new();
-                }
-                let text = self.input.take();
-                return self.submit_text(text);
-            }
+            KeyCode::Enter => return self.on_enter(),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
             KeyCode::Left => self.input.left(),
@@ -584,14 +820,14 @@ impl App {
             KeyCode::Home => self.input.home(),
             KeyCode::End => self.input.end(),
             // Вверх/вниз двигают курсор по строкам ввода; с крайней строки —
-            // листают ленту.
+            // листают историю отправленного, а без неё — ленту.
             KeyCode::Up => {
-                if !self.input.up() {
+                if !self.input.up() && !self.history_prev() {
                     self.scroll_up(1);
                 }
             }
             KeyCode::Down => {
-                if !self.input.down() {
+                if !self.input.down() && !self.history_next() {
                     self.scroll_down(1);
                 }
             }
@@ -606,24 +842,33 @@ impl App {
     /// пустом поле — выйти. Второй Ctrl+C подряд выходит всегда (см.
     /// [`Self::on_key`]).
     fn on_ctrl_c(&mut self) -> Vec<Effect> {
-        if self.busy {
+        if self.engaged() {
             return self.interrupt();
         }
         if self.input.is_empty() {
             return vec![Effect::Quit];
         }
         self.input.take();
+        self.history_pos = None;
         Vec::new()
     }
 
     /// Прервать идущий ход ([`Op::Interrupt`]); вне хода — ничего.
     fn interrupt(&mut self) -> Vec<Effect> {
-        if !self.busy {
+        if !self.engaged() {
             return Vec::new();
         }
         if !self.interrupting {
             self.interrupting = true;
-            self.notice(NoticeKind::Info, "прерываю ход… (Ctrl+C ещё раз — выход)");
+            let what = if self.busy {
+                "ход"
+            } else {
+                "компакцию"
+            };
+            self.notice(
+                NoticeKind::Info,
+                format!("прерываю {what}… (Ctrl+C ещё раз — выход)"),
+            );
         }
         vec![Effect::Submit(Op::Interrupt)]
     }
@@ -1472,5 +1717,206 @@ mod tests {
         );
         assert_eq!(app.input.text(), "строка 1\nстрока 2");
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn commands_are_slash_words_without_a_second_slash() {
+        assert_eq!(Command::parse(" /compact "), Some(Command::Compact));
+        assert_eq!(Command::parse("/clear"), Some(Command::Clear));
+        assert_eq!(Command::parse("/exit"), Some(Command::Quit));
+        assert_eq!(
+            Command::parse("/compcat"),
+            Some(Command::Unknown("/compcat".into()))
+        );
+        assert_eq!(Command::parse("/etc/hosts — что это?"), None);
+        assert_eq!(Command::parse("почини /compact"), None);
+        assert_eq!(Command::parse("/"), None);
+    }
+
+    /// ↑ с первой строки листает отправленное, ↓ возвращает набранное;
+    /// без истории ↑ по-прежнему листает ленту.
+    #[test]
+    fn up_and_down_browse_the_input_history() {
+        let mut app = app();
+        assert!(app.on_terminal_event(key(KeyCode::Up), later()).is_empty());
+        assert_eq!(app.input.text(), "");
+
+        for text in ["первое", "второе\nдве строки"] {
+            app.submit_text(text.into());
+            feed(&mut app, vec![started(), finished(StopReason::Completed)]);
+        }
+        app.submit_text("второе\nдве строки".into());
+        feed(&mut app, vec![started(), finished(StopReason::Completed)]);
+        assert_eq!(
+            app.history,
+            ["первое", "второе\nдве строки"],
+            "повтор подряд — один раз"
+        );
+
+        type_text(&mut app, "черновик");
+        app.on_terminal_event(key(KeyCode::Up), later());
+        assert_eq!(app.input.text(), "второе\nдве строки");
+        // Многострочное: ↑ сперва идёт по его строкам.
+        app.on_terminal_event(key(KeyCode::Up), later());
+        assert_eq!(app.input.text(), "второе\nдве строки");
+        app.on_terminal_event(key(KeyCode::Up), later());
+        assert_eq!(app.input.text(), "первое");
+        app.on_terminal_event(key(KeyCode::Up), later());
+        assert_eq!(app.input.text(), "первое", "старше нет — стоим");
+
+        app.on_terminal_event(key(KeyCode::Down), later());
+        assert_eq!(app.input.text(), "второе\nдве строки");
+        app.on_terminal_event(key(KeyCode::Down), later());
+        app.on_terminal_event(key(KeyCode::Down), later());
+        assert_eq!(app.input.text(), "черновик");
+    }
+
+    #[test]
+    fn help_and_unknown_commands_answer_in_the_feed() {
+        let mut app = app();
+        type_text(&mut app, "/help");
+        assert!(
+            app.on_terminal_event(key(KeyCode::Enter), later())
+                .is_empty()
+        );
+        type_text(&mut app, "/nope");
+        assert!(
+            app.on_terminal_event(key(KeyCode::Enter), later())
+                .is_empty()
+        );
+        type_text(&mut app, "/quit");
+        assert_eq!(
+            app.on_terminal_event(key(KeyCode::Enter), later()),
+            [Effect::Quit]
+        );
+        assert_eq!(
+            app.entries,
+            [
+                Entry::Notice {
+                    kind: NoticeKind::Info,
+                    text: COMMANDS_HELP.into()
+                },
+                Entry::Notice {
+                    kind: NoticeKind::Warning,
+                    text: "нет команды /nope; /help — список".into()
+                },
+            ]
+        );
+        assert!(!app.busy);
+    }
+
+    /// `/compact`: «сжимаю…» до исхода, ввод тем временем в очереди и уходит
+    /// после; во время хода команда не исполняется.
+    #[test]
+    fn compact_command_runs_between_turns_and_holds_input() {
+        let mut app = app();
+        app.submit_text("q".into());
+        assert!(
+            app.run_command(Command::Compact).is_empty(),
+            "во время хода — нет"
+        );
+        feed(&mut app, vec![started(), finished(StopReason::Completed)]);
+
+        assert_eq!(
+            app.run_command(Command::Compact),
+            [Effect::Submit(Op::Compact)]
+        );
+        assert!(app.compacting && app.engaged() && !app.busy);
+        assert!(app.submit_text("дальше".into()).is_empty());
+        assert_eq!(app.queue, ["дальше"]);
+
+        let effects = feed(
+            &mut app,
+            vec![Event::Compacted {
+                tokens_before: 4000,
+                tokens_after: 300,
+            }],
+        );
+        assert_eq!(effects, [submit("дальше")]);
+        assert!(!app.compacting && app.busy);
+
+        // Исход — предупреждение (сжимать нечего); прерывание возвращает
+        // очередь в поле.
+        feed(&mut app, vec![started(), finished(StopReason::Completed)]);
+        app.run_command(Command::Compact);
+        app.submit_text("потом".into());
+        assert_eq!(
+            app.on_terminal_event(key(KeyCode::Esc), later()),
+            [Effect::Submit(Op::Interrupt)]
+        );
+        let effects = feed(
+            &mut app,
+            vec![Event::Warning {
+                message: "компакция прервана, история не тронута".into(),
+            }],
+        );
+        assert!(effects.is_empty());
+        assert!(!app.compacting && !app.interrupting);
+        assert_eq!(app.input.text(), "потом");
+    }
+
+    #[test]
+    fn clear_command_resets_the_feed_on_cleared() {
+        let mut app = app();
+        app.submit_text("q".into());
+        feed(
+            &mut app,
+            vec![started(), delta("ответ"), finished(StopReason::Completed)],
+        );
+        assert_eq!(app.run_command(Command::Clear), [Effect::Submit(Op::Clear)]);
+        assert_eq!(app.entries.len(), 2, "лента чистится по событию ядра");
+        feed(&mut app, vec![Event::Cleared]);
+        assert!(matches!(
+            app.entries.as_slice(),
+            [Entry::Notice {
+                kind: NoticeKind::Info,
+                ..
+            }]
+        ));
+        assert_eq!(app.history, ["q"], "история ввода остаётся");
+    }
+
+    /// Resume: лента собирается из сообщений сессии теми же записями, что и
+    /// вживую; скрытое от человека (саммари) не показывается.
+    #[test]
+    fn restore_rebuilds_the_feed_from_session_messages() {
+        let mut app = app();
+        app.restore(&[
+            Message::user("вопрос"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::text("смотрю"),
+                    ContentBlock::tool_use("call_0", "bash", json!({"command": "ls"})),
+                ],
+            ),
+            Message::tool(vec![ContentBlock::tool_error("call_0", "boom")]),
+            Message::assistant("саммари").with_user_visible(false),
+            Message::assistant("готово"),
+        ]);
+        assert_eq!(app.entries.len(), 4);
+        assert_eq!(app.entries[0], Entry::User("вопрос".into()));
+        assert_eq!(app.entries[1], Entry::Assistant("смотрю".into()));
+        assert!(matches!(
+            &app.entries[2],
+            Entry::Tool(ToolEntry { status: ToolStatus::Failed(line), .. }) if line.contains("boom")
+        ));
+        assert_eq!(app.entries[3], Entry::Assistant("готово".into()));
+        assert_eq!(app.history, ["вопрос"]);
+
+        // Тот же id в новом ходе — новая строка, старая не трогается.
+        feed(
+            &mut app,
+            vec![
+                started(),
+                Event::ToolCallStarted {
+                    id: "call_0".into(),
+                    name: "read".into(),
+                    input: json!({"path": "a"}),
+                },
+            ],
+        );
+        assert!(matches!(&app.entries[2], Entry::Tool(tool) if tool.header.contains("bash")));
+        assert!(matches!(&app.entries[4], Entry::Tool(tool) if tool.header.contains("read")));
     }
 }

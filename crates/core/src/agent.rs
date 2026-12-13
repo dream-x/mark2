@@ -367,6 +367,15 @@ impl Agent {
         self
     }
 
+    /// Начать с готовой историей — resume сессии
+    /// ([`crate::session::resume_history`]). Флаги видимости сообщений
+    /// соблюдаются как есть: скрытое компакцией модели не уйдёт.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<Message>) -> Self {
+        self.history = history;
+        self
+    }
+
     /// Системный промпт, с которым агент пойдёт к модели.
     pub fn system_prompt(&self) -> &str {
         &self.system
@@ -968,6 +977,7 @@ impl AgentLoop {
                     tracing::debug!(%id, "Approve без ожидающего тул-колла — игнорируем");
                 }
                 Op::Compact => self.run_manual_compaction().await,
+                Op::Clear => self.clear_history(),
             }
         }
 
@@ -1020,7 +1030,7 @@ impl AgentLoop {
                 false
             }
             Op::Approve { .. } => false,
-            Op::Interrupt | Op::Compact => true,
+            Op::Interrupt | Op::Compact | Op::Clear => true,
         });
         if before != self.ops.pending.len() {
             tracing::debug!(
@@ -1035,17 +1045,36 @@ impl AgentLoop {
         }
     }
 
+    /// Очистка истории ([`Op::Clear`]): новый разговор в той же сессии.
+    /// В журнал — маркер [`SessionItem::Cleared`], по нему resume начинает
+    /// историю заново.
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.last_usage = None;
+        self.compacted_since_usage = false;
+        self.record(SessionItem::Cleared);
+        self.emit(Event::Cleared);
+    }
+
     /// Ручная компакция вне хода ([`Op::Compact`]).
     async fn run_manual_compaction(&mut self) {
         if !self.history.iter().any(Message::is_agent_visible) {
             tracing::debug!("Op::Compact: в истории нет видимых модели сообщений");
+            self.emit(Event::Warning {
+                message: "сжимать нечего: история пуста".to_string(),
+            });
             return;
         }
 
         let cancel = self.cancel.child_token();
         match self.compact_history(&cancel).await {
             Compaction::Done => {}
-            Compaction::Interrupted => tracing::debug!("ручная компакция прервана"),
+            Compaction::Interrupted => {
+                tracing::debug!("ручная компакция прервана");
+                self.emit(Event::Warning {
+                    message: "компакция прервана, история не тронута".to_string(),
+                });
+            }
             Compaction::Failed(error) => {
                 tracing::warn!(%error, "ручная компакция не удалась");
                 self.emit(Event::Error {
@@ -1685,6 +1714,27 @@ mod tests {
 
         /// Агент с произвольным конфигом; `cwd` всегда — временная директория.
         async fn with_config(scripts: Vec<Script>, config: AgentConfig) -> Self {
+            Self::build(scripts, config, |agent| agent).await
+        }
+
+        /// Как [`Self::new`], но агента можно донастроить до запуска.
+        async fn new_with(
+            scripts: Vec<Script>,
+            policy: PermissionPolicy,
+            max_turns: usize,
+            customize: impl FnOnce(Agent) -> Agent,
+        ) -> Self {
+            let config = AgentConfig::new("mock-model")
+                .with_policy(policy)
+                .with_max_turns(max_turns);
+            Self::build(scripts, config, customize).await
+        }
+
+        async fn build(
+            scripts: Vec<Script>,
+            config: AgentConfig,
+            customize: impl FnOnce(Agent) -> Agent,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let provider = MockProvider::new(scripts);
             let recorder = SessionRecorder::create(
@@ -1696,15 +1746,15 @@ mod tests {
             let session = recorder.path().to_path_buf();
 
             let config = config.with_cwd(dir.path());
-            let (handle, events) = Agent::new(
+            let agent = Agent::new(
                 provider.clone(),
                 ToolRegistry::with_defaults(EditStrategy::SearchReplace),
                 config,
             )
             // Промпт фиксируем: тесты не должны зависеть от AGENTS.md выше по дереву.
             .with_system_prompt("тестовый системный промпт")
-            .with_recorder(recorder)
-            .spawn();
+            .with_recorder(recorder);
+            let (handle, events) = customize(agent).spawn();
 
             Self {
                 handle,
@@ -4544,7 +4594,62 @@ mod tests {
         harness.finish().await;
     }
 
-    /// Пустую историю компактить нечем — `Op::Compact` молча ничего не делает.
+    /// `Op::Clear` между ходами: событие, маркер в сессии, и следующий
+    /// запрос к модели идёт без прошлого разговора.
+    #[tokio::test]
+    async fn clear_op_starts_a_fresh_conversation() {
+        let mut harness = Harness::new(
+            vec![text_script("первый ответ"), text_script("второй ответ")],
+            PermissionPolicy::Yolo,
+            DEFAULT_MAX_TURNS,
+        )
+        .await;
+
+        harness.turn("первый вопрос").await;
+        harness.submit(Op::Clear);
+        assert_eq!(harness.next_event().await, Event::Cleared);
+        harness.turn("второй вопрос").await;
+
+        let requests = harness.provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages, [Message::user("второй вопрос")]);
+
+        let items = harness.finish().await;
+        assert!(items.contains(&SessionItem::Cleared));
+        // Журнал append-only: первый разговор в нём остался.
+        assert_eq!(messages(&items).len(), 4);
+    }
+
+    /// Resume: агент с готовой историей продолжает разговор, скрытое
+    /// компакцией модели не уходит.
+    #[tokio::test]
+    async fn agent_with_history_continues_the_conversation() {
+        let mut harness = Harness::new_with(
+            vec![text_script("продолжаю")],
+            PermissionPolicy::Yolo,
+            DEFAULT_MAX_TURNS,
+            |agent| {
+                agent.with_history(vec![
+                    Message::user("старое").with_agent_visible(false),
+                    compact::summary_message("Task: старое"),
+                    Message::user("вопрос"),
+                    Message::assistant("ответ"),
+                ])
+            },
+        )
+        .await;
+
+        harness.turn("ещё").await;
+        let requests = harness.provider.requests();
+        let texts: Vec<String> = requests[0].messages.iter().map(Message::text).collect();
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(texts[0].contains("Task: старое"));
+        assert_eq!(texts[1..], ["вопрос", "ответ", "ещё"]);
+        harness.finish().await;
+    }
+
+    /// Пустую историю компактить нечем — `Op::Compact` ничего не делает, но
+    /// говорит об этом: фронтенд ждёт исхода, чтобы снять «сжимаю…».
     #[tokio::test]
     async fn manual_compact_on_an_empty_history_does_nothing() {
         let mut harness = Harness::new(
@@ -4555,6 +4660,12 @@ mod tests {
         .await;
 
         harness.submit(Op::Compact);
+        assert_eq!(
+            harness.next_event().await,
+            Event::Warning {
+                message: "сжимать нечего: история пуста".into()
+            }
+        );
         let events = harness.turn("вопрос").await;
         assert!(!tags(&events).contains(&"compacted".to_string()));
         assert_eq!(harness.provider.calls(), 1, "суммаризации не было");

@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    CLI[cli: print / interactive / tui] -- "Op: UserInput, Interrupt,\nApprove, Compact" --> H[AgentHandle]
+    CLI[cli: print / interactive / tui] -- "Op: UserInput, Interrupt,\nApprove, Compact, Clear" --> H[AgentHandle]
     H --> A[Agent loop\ncore/agent.rs]
     A -- "Event: TextDelta, ToolCall*, Nudge,\nApprovalRequired, Compacted,\nTurnFinished…" --> CLI
     A -- ProviderRequest --> P[Provider trait]
@@ -79,12 +79,13 @@ flowchart LR
 Второй потребитель `Op`/`Event` (`crates/cli/src/tui/`), запускается `mark2` без задачи в терминале или `--tui`; сборка агента — тот же путь `main.rs`, что у print/interactive (конфиг, провайдер, реестр тулов, `SessionRecorder`). Ядро для него не менялось: цикл `Agent::spawn` после `TurnFinished` ждёт следующий `Op::UserInput`, история копится — многоходовость была готова.
 
 - `app.rs` — состояние (`App`) и его обновление чистыми функциями: `on_agent_event(Event, now)` и `on_terminal_event(клавиша/вставка/колесо, now)` возвращают `Effect` (`Submit(Op)` / `Quit`); время — параметром, поэтому любой сценарий проверяется без терминала и без ядра.
-- `ui.rs` — отрисовка ratatui; пишет в `App::view` только размеры, по которым считается прокрутка. Тесты — снапшоты буфера `TestBackend`.
+- `ui.rs` — отрисовка ratatui; пишет в `App::view` только размеры, по которым считается прокрутка. Лента переносится через `FeedCache`: запись перепереносится, только если изменилась (сравнение с копией) или сменились ширина/режим рассуждений, в кадр клонируются только видимые строки — кадр стоит O(записей), а не O(строк сессии). Тесты — снапшоты буфера `TestBackend` и сверка кэша с переносом с нуля.
+- Слэш-команды (`/compact` → `Op::Compact`, `/clear` → `Op::Clear`, `/help`, `/quit`) и история ввода ↑↓ — в `App`; resume (`--resume`/`--continue`) собирает агента с `Agent::with_history(session::resume_history(..))` и дописывает в тот же файл (`SessionRecorder::append`), лента восстанавливается `App::restore`.
 - `wrap.rs` — свой перенос по словам (одна функция для числа строк ленты, курсора ввода и отрисовки) и санитария: весь текст ленты идёт через `render::terminal_safe`, как вопрос подтверждения.
 - `terminal.rs` — raw mode, alternate screen, захват колеса, bracketed paste; восстановление идемпотентно и зовётся из `Drop`, из panic hook'а (до печати паники) и на SIGTERM/SIGHUP/SIGINT.
 - `mod.rs` — цикл `select!`: события ядра (пачкой до кадра), клавиши (`crossterm::EventStream`), таймер спиннера, сигналы.
 
-Текст строк — заготовки `render.rs`: `→ tool`/`✓`/`✗`, `[agent] <guard>: …`, `error:`/`warning:`, вопрос `approval_prompt`, итог `usage_summary`. Ввод посреди хода ядро само бы отложило до конца хода, но его буфер невидим и `Op::Interrupt` его не чистит — Esc «стоп» тут же запустил бы отложенное. Поэтому очередь живёт в TUI: видна над полем ввода, после `TurnFinished` уходит по одному сообщению на ход, после прерывания возвращается в поле ввода. Модалка подтверждения первые 400 мс глотает клавиши: вопрос всплывает посреди набора, и `y` из набираемого текста не должен разрешить `bash`.
+Текст строк — заготовки `render.rs`: `→ tool`/`✓`/`✗`, `[agent] <guard>: …`, `error:`/`warning:`, вопрос `approval_prompt`, итог `usage_summary`. Ввод посреди хода ядро само отложит до конца хода (а прерывание этот буфер сбросит с `Warning`), но буфер невидим и неотзываем. Поэтому очередь живёт в TUI: видна над полем ввода, после `TurnFinished` уходит по одному сообщению на ход, после прерывания возвращается в поле ввода. Модалка подтверждения первые 400 мс глотает клавиши: вопрос всплывает посреди набора, и `y` из набираемого текста не должен разрешить `bash`.
 
 ## Тестирование
 

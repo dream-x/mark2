@@ -101,6 +101,9 @@ pub enum Event {
         /// Счётчики.
         usage: Usage,
     },
+    /// История очищена по [`Op::Clear`]: следующий ход модель начинает с
+    /// чистого листа (системный промпт и тулы те же).
+    Cleared,
     /// История сжата компакцией.
     Compacted {
         /// Оценка занятости контекста до компакции.
@@ -186,8 +189,13 @@ pub enum Op {
         /// Решение пользователя.
         decision: ApprovalDecision,
     },
-    /// Сжать историю вручную, не дожидаясь порога.
+    /// Сжать историю вручную, не дожидаясь порога. Исход сообщается
+    /// всегда: [`Event::Compacted`], [`Event::Error`] или [`Event::Warning`]
+    /// (сжимать нечего, компакция прервана).
     Compact,
+    /// Очистить историю (новый разговор в той же сессии) — между ходами;
+    /// ответ — [`Event::Cleared`].
+    Clear,
 }
 
 impl Op {
@@ -288,6 +296,7 @@ mod tests {
             Event::Usage {
                 usage: Usage::new(100, 20),
             },
+            Event::Cleared,
             Event::Compacted {
                 tokens_before: 12_000,
                 tokens_after: 3_000,
@@ -311,6 +320,7 @@ mod tests {
             Op::allow("call_1"),
             Op::deny("call_2"),
             Op::Compact,
+            Op::Clear,
         ]
     }
 
@@ -357,6 +367,7 @@ mod tests {
                 "approval_required",
                 "message_complete",
                 "usage",
+                "cleared",
                 "compacted",
                 "turn_finished",
                 "error",

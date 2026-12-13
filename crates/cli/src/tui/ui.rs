@@ -30,8 +30,8 @@ const QUEUE_ROWS: usize = 3;
 const USER_PREFIX: &str = "› ";
 
 /// Подсказка клавиш под полем ввода.
-const HINT: &str = " Enter — отправить · Alt+Enter/Ctrl+J — перенос · PgUp/PgDn — лента · \
-                    Ctrl+T — рассуждения · Ctrl+D — выход ";
+const HINT: &str = " Enter — отправить · Alt+Enter/Ctrl+J — перенос · ↑↓ — история · \
+                    PgUp/PgDn — лента · Ctrl+T — рассуждения · /help — команды ";
 
 /// Заголовок поля ввода во время хода.
 const BUSY_TITLE: &str = " ход идёт · Enter — в очередь · Esc — прервать ";
@@ -104,7 +104,91 @@ fn gap(previous: Kind, next: Kind) -> bool {
     next == Kind::User || previous == Kind::User || (next == Kind::Model && previous != Kind::Model)
 }
 
-/// Строки ленты при ширине `width`, уже перенесённые.
+/// Перенесённые строки ленты по записям — между кадрами.
+///
+/// Без кэша каждый кадр (а их до 8 в секунду от спиннера плюс кадр на
+/// пачку дельт) переносил бы всю историю заново — O(сессия). Запись
+/// переносится, только если изменилась (сравнение с копией — `memcmp`, на
+/// порядки дешевле переноса по ширине символов) или сменились ширина и
+/// режим рассуждений. В кадр клонируются только видимые строки.
+#[derive(Debug, Default)]
+pub struct FeedCache {
+    width: usize,
+    show_thinking: bool,
+    items: Vec<CachedEntry>,
+    total_rows: usize,
+}
+
+#[derive(Debug)]
+struct CachedEntry {
+    entry: Entry,
+    kind: Option<Kind>,
+    lines: Vec<Line<'static>>,
+}
+
+impl FeedCache {
+    /// Привести кэш к записям `entries`; вернуть число строк ленты.
+    pub fn update(&mut self, entries: &[Entry], width: usize, show_thinking: bool) -> usize {
+        if width != self.width || show_thinking != self.show_thinking {
+            self.items.clear();
+            self.width = width;
+            self.show_thinking = show_thinking;
+        }
+        self.items.truncate(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if self
+                .items
+                .get(index)
+                .is_some_and(|cached| cached.entry == *entry)
+            {
+                continue;
+            }
+            let kind = visible_kind(entry, show_thinking);
+            let mut lines = Vec::new();
+            if kind.is_some() {
+                push_entry(&mut lines, entry, show_thinking, width);
+            }
+            let cached = CachedEntry {
+                entry: entry.clone(),
+                kind,
+                lines,
+            };
+            match self.items.get_mut(index) {
+                Some(slot) => *slot = cached,
+                None => self.items.push(cached),
+            }
+        }
+        self.total_rows = self.rows().count();
+        self.total_rows
+    }
+
+    /// Строки ленты по порядку; `None` — пустая строка между записями.
+    fn rows(&self) -> impl Iterator<Item = Option<&Line<'static>>> {
+        let mut previous = None;
+        self.items.iter().flat_map(move |item| {
+            let Some(kind) = item.kind else {
+                return None.into_iter().chain(Vec::new());
+            };
+            let gap = previous.is_some_and(|previous| gap(previous, kind));
+            previous = Some(kind);
+            let lines: Vec<Option<&Line<'static>>> = item.lines.iter().map(Some).collect();
+            gap.then_some(None).into_iter().chain(lines)
+        })
+    }
+
+    /// Видимое окно: `height` строк с `top`.
+    pub fn window(&self, top: usize, height: usize) -> Vec<Line<'static>> {
+        self.rows()
+            .skip(top)
+            .take(height)
+            .map(|line| line.cloned().unwrap_or_default())
+            .collect()
+    }
+}
+
+/// Строки ленты при ширине `width`, уже перенесённые (без кэша — эталон
+/// для [`FeedCache`]).
+#[cfg(test)]
 pub fn feed_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut previous = None;
@@ -226,16 +310,14 @@ fn push_wrapped(
 }
 
 fn draw_feed(frame: &mut Frame, app: &mut App, area: Rect) {
-    let lines = feed_lines(app, area.width as usize);
+    let total = app
+        .feed
+        .update(&app.entries, area.width as usize, app.show_thinking);
     app.view.height = area.height as usize;
-    app.view.total_rows = lines.len();
+    app.view.total_rows = total;
     app.settle_scroll();
     let top = app.top();
-    let visible: Vec<Line> = lines
-        .into_iter()
-        .skip(top)
-        .take(area.height as usize)
-        .collect();
+    let visible = app.feed.window(top, area.height as usize);
     frame.render_widget(Paragraph::new(visible), area);
 
     // Лента прокручена вверх — в правом нижнем углу, сколько осталось ниже.
@@ -333,7 +415,7 @@ impl InputLayout {
 }
 
 fn draw_input(frame: &mut Frame, app: &App, input: &InputLayout, area: Rect) {
-    let border = if app.busy {
+    let border = if app.engaged() {
         Style::new().fg(Color::Yellow)
     } else {
         Style::new().dim()
@@ -341,7 +423,7 @@ fn draw_input(frame: &mut Frame, app: &App, input: &InputLayout, area: Rect) {
     let mut block = Block::bordered()
         .border_style(border)
         .title_bottom(Line::from(HINT).dim());
-    if app.busy {
+    if app.engaged() {
         block = block.title(Line::from(BUSY_TITLE).fg(Color::Yellow));
     }
     let inner = block.inner(area);
@@ -391,6 +473,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.busy {
         (
             format!("{spinner} ход идёт"),
+            Style::new().fg(Color::Yellow),
+        )
+    } else if app.compacting {
+        (
+            format!("{spinner} сжимаю историю"),
             Style::new().fg(Color::Yellow),
         )
     } else {
@@ -571,7 +658,7 @@ mod tests {
                 "",
                 "┌ ход идёт · Enter — в очередь · Esc — прервать ───────────┐",
                 "│Напиши задачу…                                            │",
-                "└ Enter — отправить · Alt+Enter/Ctrl+J — перенос · PgUp/PgD┘",
+                "└ Enter — отправить · Alt+Enter/Ctrl+J — перенос · ↑↓ — ист┘",
                 " qwen3.5:9b · ~/work │ ⠋ ход идёт",
             ]
         );
@@ -650,7 +737,7 @@ mod tests {
                 "└ y — разрешить · n/Esc — запретить · Ctrl+C — прервать ход┘",
                 "┌ ход идёт · Enter — в очередь · Esc — прервать ───────────┐",
                 "│Напиши задачу…                                            │",
-                "└ Enter — отправить · Alt+Enter/Ctrl+J — перенос · PgUp/PgD┘",
+                "└ Enter — отправить · Alt+Enter/Ctrl+J — перенос · ↑↓ — ист┘",
                 " qwen3.5:9b · ~/work │ ? ждёт подтверждения",
             ]
         );
@@ -945,5 +1032,76 @@ mod tests {
         );
         assert_eq!(lines[1].spans[0].style.fg, Some(Color::Red));
         assert_eq!(lines[2].spans[0].style.fg, Some(Color::Red));
+    }
+
+    /// Кэш ленты даёт ровно те же строки, что перенос с нуля: после
+    /// дописывания в стрим, смены статуса тула в середине, смены ширины и
+    /// режима рассуждений, очистки.
+    #[test]
+    fn feed_cache_matches_a_full_rewrap() {
+        let text = |lines: &[Line]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect()
+        };
+        let check = |app: &mut App, width: usize| {
+            let total = app.feed.update(&app.entries, width, app.show_thinking);
+            let expected = feed_lines(app, width);
+            assert_eq!(total, expected.len());
+            assert_eq!(text(&app.feed.window(0, usize::MAX)), text(&expected));
+            assert_eq!(text(&app.feed.window(1, 2)), text(&expected[1..3]));
+        };
+
+        let mut app = app();
+        app.submit_text("вопрос".into());
+        feed(
+            &mut app,
+            vec![
+                Event::TurnStarted {
+                    turn_id: "t".into(),
+                },
+                Event::ThinkingDelta {
+                    text: "думаю".into(),
+                },
+                Event::ToolCallStarted {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "ls"}),
+                },
+                Event::TextDelta {
+                    text: "начало ".into(),
+                },
+            ],
+        );
+        check(&mut app, 30);
+        feed(
+            &mut app,
+            vec![
+                Event::TextDelta {
+                    text: "длинного ответа, который переносится".into(),
+                },
+                Event::ToolCallOutput {
+                    id: "c1".into(),
+                    chunk: "a\nb\n".into(),
+                },
+                Event::ToolCallFinished {
+                    id: "c1".into(),
+                    content: "a\nb".into(),
+                    is_error: false,
+                },
+            ],
+        );
+        check(&mut app, 30);
+        check(&mut app, 12);
+        app.show_thinking = true;
+        check(&mut app, 12);
+        feed(&mut app, vec![Event::Cleared]);
+        check(&mut app, 12);
     }
 }
