@@ -85,6 +85,7 @@ model = "qwen3.5:9b"
 policy = "ask_writes"      # yolo | ask_writes | read_only
 # max_turns = 50
 # arg_coercion = false     # не приводить "60" → 60 в аргументах тулов (абляция)
+# self_check = false       # убрать из промпта правило «перед "готово" проверь как пользователь»
 # memory_file = "notes/memory.md"  # вместо ближайшего .mark2.memory.md (от директории конфига)
 
 [models."qwen3.5"]         # матчится по подстроке id модели

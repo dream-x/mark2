@@ -38,11 +38,24 @@ const PROJECT_SECTION: &str = "# Project instructions";
 /// Заголовок секции памяти.
 pub const MEMORY_SECTION: &str = "## Memory";
 
-/// Личность и правила агента без проектной секции.
+/// Правило самопроверки перед «готово» (T24, 2026-11-11). Отдельной
+/// константой: его можно убрать конфигом (`[agent] self_check = false`).
+pub const SELF_CHECK_RULE: &str = "- Before reporting done, check the result as a user would: run \
+     the tests and the program; drive a web page in a headless browser if one is installed, not \
+     just its API.\n";
+
+/// Личность и правила агента без проектной секции, правило самопроверки
+/// включено.
+pub fn base_prompt(cwd: &Path) -> String {
+    base_prompt_with(cwd, true)
+}
+
+/// Личность и правила агента без проектной секции; `self_check` — есть ли в
+/// них [`SELF_CHECK_RULE`].
 ///
 /// `{cwd}` — единственная подстановка: она стабильна в пределах сессии, так что
 /// префикс промпта остаётся неизменным.
-pub fn base_prompt(cwd: &Path) -> String {
+pub fn base_prompt_with(cwd: &Path, self_check: bool) -> String {
     format!(
         "You are mark2, a coding agent in the user's terminal.\n\
          \n\
@@ -56,11 +69,11 @@ pub fn base_prompt(cwd: &Path) -> String {
          task is done.\n\
          - On a tool error, fix the call or code and retry; don't ask the user to run what you \
          can.\n\
-         - Before reporting done, check the result as a user would: run the tests and the \
-         program; drive a web page in a headless browser if one is installed, not just its API.\n\
+         {self_check}\
          - Answer briefly in plain sentences, in the user's language. No preamble, no \
          restating output they saw.",
         cwd = cwd.display(),
+        self_check = if self_check { SELF_CHECK_RULE } else { "" },
     )
 }
 
@@ -76,7 +89,20 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// [`system_prompt`] плюс секция памяти, если память есть. `None` — ровно
 /// [`system_prompt`], без единого лишнего байта.
 pub fn system_prompt_with_memory(cwd: &Path, memory: Option<&Memory>) -> String {
-    let prompt = system_prompt(cwd);
+    system_prompt_with_memory_and(cwd, memory, true)
+}
+
+/// [`system_prompt_with_memory`] с явным выбором правила самопроверки.
+pub fn system_prompt_with_memory_and(
+    cwd: &Path,
+    memory: Option<&Memory>,
+    self_check: bool,
+) -> String {
+    let base = base_prompt_with(cwd, self_check);
+    let prompt = match find_agents_md(cwd) {
+        Some((path, content)) => with_project_instructions(&base, &path, &content),
+        None => base,
+    };
     match memory {
         Some(memory) => with_memory(&prompt, memory, cwd),
         None => prompt,
@@ -202,6 +228,19 @@ mod tests {
         ] {
             assert!(rule.contains(action), "{action:?} нет в правиле: {rule}");
         }
+    }
+
+    /// `self_check = false` убирает ровно строку правила, остальной промпт —
+    /// байт-в-байт тот же.
+    #[test]
+    fn self_check_off_removes_exactly_the_rule() {
+        let cwd = Path::new("/work");
+        let on = base_prompt_with(cwd, true);
+        let off = base_prompt_with(cwd, false);
+        assert_eq!(on, base_prompt(cwd));
+        assert!(on.contains(SELF_CHECK_RULE));
+        assert!(!off.contains("Before reporting done"));
+        assert_eq!(on.replacen(SELF_CHECK_RULE, "", 1), off);
     }
 
     #[test]

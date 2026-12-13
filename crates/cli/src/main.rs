@@ -251,6 +251,7 @@ impl Args {
                 loop_detection: None,
                 write_churn: None,
                 arg_coercion: None,
+                self_check: None,
                 memory_file: None,
                 post_edit_command: None,
                 post_edit_timeout_seconds: None,
@@ -505,6 +506,9 @@ fn agent_config(config: &Config, model: &str, cwd: &Path, settings: ModelSetting
     }
     if let Some(threshold) = config.agent.write_churn {
         agent_config.write_churn = threshold;
+    }
+    if let Some(enabled) = config.agent.self_check {
+        agent_config.self_check = enabled;
     }
     agent_config.max_tokens = config.agent.max_tokens;
     agent_config.temperature = config.agent.temperature;

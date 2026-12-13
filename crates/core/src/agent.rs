@@ -167,8 +167,8 @@ pub struct AgentConfig {
     /// Когда и как сжимать историю.
     pub compaction: CompactionConfig,
     /// Детектор зацикливания: с какого подряд идентичного тул-колла перестать
-    /// его исполнять. На удвоенном пороге ход завершается ошибкой. `0` —
-    /// детектор выключен; `1` равносилен `2` (иначе блокировался бы любой
+    /// его исполнять (ход при этом не останавливается). `0` — детектор
+    /// выключен; `1` равносилен `2` (иначе блокировался бы любой
     /// первый вызов).
     pub loop_detection: usize,
     /// Сенсор write-churn: с какой подряд записи (`write`/`edit`) в один и тот
@@ -184,6 +184,11 @@ pub struct AgentConfig {
     /// Post-edit сенсор ([`crate::post_edit`]): проверка после каждого
     /// успешного `write`/`edit`. `None` (по умолчанию) — сенсора нет вовсе.
     pub post_edit: Option<PostEditCheck>,
+    /// Правило самопроверки в системном промпте («перед "готово" проверь как
+    /// пользователь», [`prompt::SELF_CHECK_RULE`]). По умолчанию включено;
+    /// `false` убирает строку целиком — для задач без UI, где она стоит
+    /// времени без выигрыша (`docs/decisions.md`).
+    pub self_check: bool,
 }
 
 impl Default for AgentConfig {
@@ -200,6 +205,7 @@ impl Default for AgentConfig {
             write_churn: DEFAULT_WRITE_CHURN,
             memory_file: None,
             post_edit: None,
+            self_check: true,
         }
     }
 }
@@ -259,6 +265,13 @@ impl AgentConfig {
     #[must_use]
     pub fn with_loop_detection(mut self, threshold: usize) -> Self {
         self.loop_detection = threshold;
+        self
+    }
+
+    /// Включить или убрать правило самопроверки в промпте.
+    #[must_use]
+    pub fn with_self_check(mut self, enabled: bool) -> Self {
+        self.self_check = enabled;
         self
     }
 
@@ -322,7 +335,8 @@ impl Agent {
     /// следующей.
     pub fn new(provider: Arc<dyn Provider>, registry: ToolRegistry, config: AgentConfig) -> Self {
         let memory = memory::load_memory(&config.cwd, config.memory_file.as_deref());
-        let system = prompt::system_prompt_with_memory(&config.cwd, memory.as_ref());
+        let system =
+            prompt::system_prompt_with_memory_and(&config.cwd, memory.as_ref(), config.self_check);
         let tool_defs = registry.defs();
         Self {
             provider,
@@ -3914,6 +3928,30 @@ mod tests {
         assert_eq!(agent.config().max_turns, DEFAULT_MAX_TURNS);
         assert_eq!(agent.config().policy, PermissionPolicy::AskWrites);
         assert!(format!("{agent:?}").contains("mock"));
+    }
+
+    /// `self_check = false` убирает правило самопроверки из промпта агента.
+    #[test]
+    fn self_check_off_drops_the_rule_from_the_agent_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = |enabled| {
+            Agent::new(
+                MockProvider::new(vec![text_script("ок")]),
+                ToolRegistry::new(),
+                AgentConfig::new("mock-model")
+                    .with_cwd(dir.path())
+                    .with_self_check(enabled),
+            )
+        };
+        assert!(
+            agent(true)
+                .system_prompt()
+                .contains(prompt::SELF_CHECK_RULE)
+        );
+        assert_eq!(
+            agent(false).system_prompt(),
+            prompt::base_prompt_with(dir.path(), false)
+        );
     }
 
     // ──────────────────────────── память ────────────────────────────

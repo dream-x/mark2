@@ -226,6 +226,10 @@ pub struct AgentSettings {
     /// там, где ждут целое; см. [`crate::tools::ToolRegistry::coerce_input`]).
     /// По умолчанию включено; `false` — для абляции в бенче.
     pub arg_coercion: Option<bool>,
+    /// Правило самопроверки в системном промпте («перед "готово" проверь как
+    /// пользователь»). По умолчанию включено; `false` убирает строку — для
+    /// задач без UI (main-тир бенча), где она стоит времени без выигрыша.
+    pub self_check: Option<bool>,
     /// Файл памяти агента вместо ближайшего `.mark2.memory.md` (см.
     /// [`crate::memory`]). Относительный путь резолвится от директории
     /// конфиг-файла, в котором написан ([`Config::parse`]); пустая строка —
@@ -338,6 +342,7 @@ impl Config {
                 loop_detection: other.agent.loop_detection.or(agent.loop_detection),
                 write_churn: other.agent.write_churn.or(agent.write_churn),
                 arg_coercion: other.agent.arg_coercion.or(agent.arg_coercion),
+                self_check: other.agent.self_check.or(agent.self_check),
                 memory_file: other.agent.memory_file.or(agent.memory_file),
                 post_edit_command: other.agent.post_edit_command.or(agent.post_edit_command),
                 post_edit_timeout_seconds: other
@@ -888,6 +893,20 @@ context_limit = 8192
             assert!(text.contains("cfg.toml"), "{bad}: {text}");
             assert!(text.contains("true, false или порог"), "{bad}: {text}");
         }
+    }
+
+    /// `self_check` — выключатель правила самопроверки; старший слой
+    /// побеждает, не-bool — ошибка.
+    #[test]
+    fn self_check_is_a_switch_that_merges_by_priority() {
+        assert_eq!(layer("[agent]\n").agent.self_check, None);
+        let on = layer("[agent]\nself_check = true\n");
+        let off = layer("[agent]\nself_check = false\n");
+        assert_eq!(off.agent.self_check, Some(false));
+        assert_eq!(on.clone().merge(off.clone()).agent.self_check, Some(false));
+        assert_eq!(off.clone().merge(layer("")).agent.self_check, Some(false));
+        assert_eq!(off.merge(on).agent.self_check, Some(true));
+        assert!(Config::parse("[agent]\nself_check = 1\n", "cfg.toml").is_err());
     }
 
     /// `arg_coercion` — выключатель приведения типов аргументов (абляция):
