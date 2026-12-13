@@ -573,6 +573,37 @@ pub fn search_boundary() -> Option<PathBuf> {
     home.parent().is_some().then_some(home)
 }
 
+/// Прочитать проектный файл, который уходит в системный промпт (`AGENTS.md`,
+/// файл памяти): как [`std::fs::read_to_string`], но симлинк, чья настоящая
+/// цель лежит вне директории самой ссылки, не читается — ошибка
+/// [`std::io::ErrorKind::PermissionDenied`].
+///
+/// Зачем: репозиторий приезжает чужим, и `AGENTS.md -> ~/.ssh/id_rsa` иначе
+/// отправил бы секрет провайдеру модели без единого вопроса. Цель внутри той
+/// же директории (или глубже) — законная раскладка, читается. Сравнение — по
+/// канонизированным путям, так что симлинки в самих директориях
+/// (`/var -> /private/var` на macOS) не мешают.
+pub fn read_project_file(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        let target = path.canonicalize()?;
+        let dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if !target.starts_with(&dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "симлинк ведёт вне своей директории ({}), не читаю",
+                    target.display()
+                ),
+            ));
+        }
+    }
+    std::fs::read_to_string(path)
+}
+
 /// Директории, где ищутся проектные файлы (`.mark2.toml`, `AGENTS.md`,
 /// `.mark2.memory.md`), ближайшая первой: от `from` вверх, но не выше `home`
 /// (включительно). `from` вне `home` (или `home` неизвестна) — только сам

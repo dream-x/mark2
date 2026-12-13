@@ -190,7 +190,7 @@ pub fn load_memory_within(
     home: Option<&Path>,
 ) -> Option<Memory> {
     let path = memory_path_within(cwd, explicit, home)?;
-    match std::fs::read_to_string(&path) {
+    match crate::config::read_project_file(&path) {
         Ok(text) => Memory::from_text(path, &text),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => {
@@ -428,5 +428,29 @@ mod tests {
         let memory = load_memory(dir.path(), None).unwrap();
         assert!(memory.truncated);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Файл памяти — симлинк наружу своей директории (найденный поиском или
+    /// заданный `memory_file`): не читается; внутрь — читается.
+    #[cfg(unix)]
+    #[test]
+    fn memory_symlink_outside_its_directory_is_not_read() {
+        let dir = tempdir();
+        let root = dir.path();
+        std::fs::write(root.join("secret"), "token=hunter2\n").unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), repo.join(MEMORY_FILE)).unwrap();
+        assert_eq!(load_in(root, &repo), None, "найденный поиском");
+        assert_eq!(
+            load_memory_within(&repo, Some(Path::new(MEMORY_FILE)), Some(root)),
+            None,
+            "заданный memory_file"
+        );
+
+        std::fs::remove_file(repo.join(MEMORY_FILE)).unwrap();
+        std::fs::write(repo.join("notes.md"), "- факт\n").unwrap();
+        std::os::unix::fs::symlink("notes.md", repo.join(MEMORY_FILE)).unwrap();
+        assert_eq!(load_in(root, &repo).unwrap().content, "- факт");
     }
 }

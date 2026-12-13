@@ -26,7 +26,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::config::{search_boundary, upward_dirs};
+use crate::config::{read_project_file, search_boundary, upward_dirs};
 use crate::memory::Memory;
 
 /// Имя файла проектных инструкций.
@@ -159,7 +159,7 @@ pub fn find_agents_md(cwd: &Path) -> Option<(PathBuf, String)> {
 pub fn find_agents_md_within(cwd: &Path, home: Option<&Path>) -> Option<(PathBuf, String)> {
     for dir in upward_dirs(cwd, home) {
         let candidate = dir.join(AGENTS_MD);
-        match std::fs::read_to_string(&candidate) {
+        match read_project_file(&candidate) {
             Ok(content) => return Some((candidate, content)),
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -466,5 +466,28 @@ mod tests {
         let (path, content) = find_agents_md_within(&nested, Some(dir.path())).unwrap();
         assert_eq!(path, dir.path().join(AGENTS_MD));
         assert_eq!(content, "выше");
+    }
+
+    /// `AGENTS.md`, сделанный симлинком на файл вне своей директории (секрет
+    /// пользователя в чужом репозитории), в промпт не читается; симлинк
+    /// внутрь той же директории — читается.
+    #[cfg(unix)]
+    #[test]
+    fn agents_md_symlink_outside_its_directory_is_not_read() {
+        let home = tempfile::tempdir().unwrap();
+        let secret = home.path().join("secret");
+        std::fs::write(&secret, "PRIVATE KEY").unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(&secret, repo.join(AGENTS_MD)).unwrap();
+        assert_eq!(find_agents_md_within(&repo, Some(home.path())), None);
+
+        // Внутри директории ссылки — законно.
+        std::fs::remove_file(repo.join(AGENTS_MD)).unwrap();
+        std::fs::create_dir(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs/rules.md"), "правила").unwrap();
+        std::os::unix::fs::symlink("docs/rules.md", repo.join(AGENTS_MD)).unwrap();
+        let (_, content) = find_agents_md_within(&repo, Some(home.path())).unwrap();
+        assert_eq!(content, "правила");
     }
 }
