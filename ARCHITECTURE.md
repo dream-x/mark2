@@ -13,7 +13,7 @@
 ```mermaid
 flowchart LR
     CLI[cli: print / interactive / tui] -- "Op: UserInput, Interrupt,\nApprove, Compact, Clear" --> H[AgentHandle]
-    H --> A[Agent loop\ncore/agent.rs]
+    H --> A[Agent loop\ncore/agent/]
     A -- "Event: TextDelta, ToolCall*, Nudge,\nApprovalRequired, Compacted,\nTurnFinished…" --> CLI
     A -- ProviderRequest --> P[Provider trait]
     P --> O[openai_compat\nSSE-стриминг]
@@ -30,7 +30,7 @@ flowchart LR
 | — `message.rs` | Нейтральный формат: `Message`, `ContentBlock` (Text/Thinking/ToolUse/ToolResult), `MessageMetadata` (флаги видимости `agent_visible`/`user_visible`), `Usage` |
 | — `event.rs` | `Event` и `Op` — serde-tagged, snake_case, стабильные wire-имена |
 | — `provider.rs` | `trait Provider` (один обязательный метод `stream()`), `ProviderRequest`, `StreamChunk`, `ToolDef`, `ProviderError` (в т.ч. `ContextLengthExceeded` — на нём висит компакция) |
-| — `agent.rs` | Цикл: `Agent::spawn() → (AgentHandle, Receiver<Event>)`; сэмплинг → тул-коллы → результаты → повтор; permission-гейт, отмена, интеграция компакции и сессий |
+| — `agent/` | Цикл: `Agent::spawn() → (AgentHandle, Receiver<Event>)`; сэмплинг → тул-коллы → результаты → повтор; permission-гейт, отмена, интеграция компакции и сессий. `mod.rs` — `AgentConfig`, `Agent`, `AgentHandle`; `run.rs` — `AgentLoop` (ход, сэмплинг, тулы, компакция); `ops.rs` — буфер команд и гонка с прерыванием; `guards.rs` — детектор зацикливания и write-churn; `tests/` — `MockProvider`/`Harness` и тесты по разделам |
 | — `tools/` | `trait Tool` + `ToolRegistry` (schemars-схемы, приведение типов аргументов к схеме — `coerce.rs`, jsonschema-валидация, retry-with-error); bash/read/grep/write/edit (`grep` — read-only поиск внутри cwd с капами); `confine.rs` — замок путей внутри cwd: `read`/`grep` канонизируют путь целиком, `write`/`edit` — покомпонентно (цель может не существовать; путь снаружи, даже несуществующий, — отказ «outside the working directory», висячий симлинк — отказ своим текстом; пишется резолвленный путь); `bash.rs::run_shell` — общий запуск `bash` и post-edit проверки, окружение детей без секретов (`scrub_env`, `SECRET_ENV_PATTERNS`); сетевые `web_fetch` (HTML → текст, `html.rs`) и `web_search` (SearXNG, только при заданном адресе) — общее в `web.rs`: капы, маркеры недоверенных данных |
 | — `permission.rs` | `PermissionPolicy`: Yolo / AskWrites / ReadOnly; allowlist `READ_ONLY_TOOLS` (`read`/`grep`) — всё остальное за гейтом, включая мутирующие (`bash`/`edit`/`write`), сетевые (`web_fetch`/`web_search`) и неклассифицированные тулы |
 | — `prompt.rs` | Системный промпт (≤1000 токенов вместе со схемами локальных тулов, сетевые — надбавка ≤175) + поиск AGENTS.md вверх от cwd, не выше `$HOME` (ближайший выигрывает) + секция `## Memory` последней, если есть память |
