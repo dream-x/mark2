@@ -681,15 +681,19 @@ impl Pump {
             Event::TurnFinished { reason } => self.finish_turn(reason),
             Event::Error { message } => {
                 let mut turns = self.turns.lock().unwrap();
-                if !turns.prompts.is_empty() {
-                    turns.error = Some(message);
-                } else if turns.command.is_some() {
+                if turns.prompts.is_empty() && turns.command.is_some() {
                     drop(turns);
                     self.finish_command(Err(message));
-                } else {
-                    drop(turns);
-                    self.thought(&render::error_line(&message, plain()));
+                    return;
                 }
+                // Ход может пережить ошибку (неудачная компакция по порогу) —
+                // поэтому она видна сразу; кончится ход `Error` — её же текст
+                // уйдёт ответом на промпт.
+                if !turns.prompts.is_empty() {
+                    turns.error = Some(message.clone());
+                }
+                drop(turns);
+                self.thought(&render::error_line(&message, plain()));
             }
             Event::Warning { message } => {
                 self.thought(&render::warning_line(&message, plain()));
