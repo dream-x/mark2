@@ -46,6 +46,7 @@ pub mod web_search;
 pub mod write;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jsonschema::Validator;
@@ -91,13 +92,30 @@ impl ToolOutput {
     }
 }
 
+/// Приёмник промежуточного вывода тула: агент превращает куски в
+/// [`crate::Event::ToolCallOutput`]. Зовётся из тула синхронно, поэтому
+/// обязан быть дешёвым (отправка в канал).
+pub type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Контекст выполнения тула.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolCtx {
     /// Рабочая директория: относительные пути тулов резолвятся от неё.
     pub cwd: PathBuf,
     /// Отмена хода — единственный примитив прерывания в ядре.
     pub cancel: CancellationToken,
+    /// Куда стримить промежуточный вывод (`bash`); `None` — никуда.
+    pub output: Option<OutputSink>,
+}
+
+impl std::fmt::Debug for ToolCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolCtx")
+            .field("cwd", &self.cwd)
+            .field("cancel", &self.cancel)
+            .field("output", &self.output.is_some())
+            .finish()
+    }
 }
 
 impl ToolCtx {
@@ -106,6 +124,7 @@ impl ToolCtx {
         Self {
             cwd: cwd.into(),
             cancel: CancellationToken::new(),
+            output: None,
         }
     }
 
@@ -114,7 +133,15 @@ impl ToolCtx {
         Self {
             cwd: cwd.into(),
             cancel,
+            output: None,
         }
+    }
+
+    /// Стримить промежуточный вывод в `sink`.
+    #[must_use]
+    pub fn with_output(mut self, sink: OutputSink) -> Self {
+        self.output = Some(sink);
+        self
     }
 
     /// Абсолютный путь: абсолютный вход — как есть, относительный — от [`Self::cwd`].

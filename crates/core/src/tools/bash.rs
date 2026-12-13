@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::{Tool, ToolCtx, ToolOutput, input_schema_for};
+use super::{OutputSink, Tool, ToolCtx, ToolOutput, input_schema_for};
 
 /// Таймаут по умолчанию.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -190,12 +190,13 @@ impl Tool for BashTool {
         let ShellRun {
             outcome,
             mut output,
-        } = match run_shell(
+        } = match run_shell_streaming(
             &input.command,
             &ctx.cwd,
             timeout,
             &ctx.cancel,
             OutputCap::head(MAX_OUTPUT_BYTES),
+            ctx.output.as_ref(),
         )
         .await
         {
@@ -306,6 +307,20 @@ pub(crate) async fn run_shell(
     cancel: &CancellationToken,
     cap: OutputCap,
 ) -> Result<ShellRun, String> {
+    run_shell_streaming(command, cwd, timeout, cancel, cap, None).await
+}
+
+/// [`run_shell`], который вдобавок отдаёт вывод кусками в `sink` по мере
+/// чтения ([`StreamOut`]: UTF-8 не рвётся, поток ограничен
+/// [`MAX_STREAM_BYTES`]). На результат для модели стрим не влияет.
+pub(crate) async fn run_shell_streaming(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    cap: OutputCap,
+    sink: Option<&OutputSink>,
+) -> Result<ShellRun, String> {
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -330,10 +345,11 @@ pub(crate) async fn run_shell(
     };
 
     let mut captured = Captured::default();
+    let mut stream = sink.map(StreamOut::new);
 
     let outcome = {
         let run = async {
-            drain_capped(&mut stdout, &mut captured, cap).await;
+            drain_capped(&mut stdout, &mut captured, cap, stream.as_mut()).await;
             child.wait().await
         };
 
@@ -351,6 +367,9 @@ pub(crate) async fn run_shell(
     if !matches!(outcome, Outcome::Finished(_)) {
         kill_process_group(pid).await;
         let _ = child.kill().await;
+    }
+    if let Some(stream) = stream.as_mut() {
+        stream.flush();
     }
 
     Ok(ShellRun {
@@ -416,12 +435,16 @@ async fn drain_capped<R: AsyncRead + Unpin>(
     reader: &mut R,
     captured: &mut Captured,
     cap: OutputCap,
+    mut stream: Option<&mut StreamOut<'_>>,
 ) {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
+                if let Some(stream) = stream.as_deref_mut() {
+                    stream.push(&chunk[..read]);
+                }
                 captured.total += read;
                 let mut rest = &chunk[..read];
                 if captured.head.len() < cap.head {
@@ -442,6 +465,88 @@ async fn drain_capped<R: AsyncRead + Unpin>(
     if captured.tail.len() > cap.tail {
         let excess = captured.tail.len() - cap.tail;
         captured.tail.drain(..excess);
+    }
+}
+
+/// Сколько байт вывода одного вызова стримится наружу. Дальше — одна строка
+/// о том, что поток обрезан: фронтенду хватит и хвоста результата, а
+/// неограниченный стрим (`yes`, `cat` большого лога) забил бы канал событий.
+pub const MAX_STREAM_BYTES: usize = 1 << 20;
+
+/// Маркер обрезки стрима.
+const STREAM_TRUNCATED: &str = "\n[mark2: live output truncated, the full result follows]\n";
+
+/// Перекодировщик байтового вывода в UTF-8-куски для [`OutputSink`]:
+/// неполная многобайтовая последовательность на краю чтения ждёт
+/// следующего куска, битые байты — U+FFFD.
+pub(crate) struct StreamOut<'a> {
+    sink: &'a OutputSink,
+    pending: Vec<u8>,
+    sent: usize,
+    truncated: bool,
+}
+
+impl<'a> StreamOut<'a> {
+    fn new(sink: &'a OutputSink) -> Self {
+        Self {
+            sink,
+            pending: Vec::new(),
+            sent: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.truncated {
+            return;
+        }
+        let room = MAX_STREAM_BYTES.saturating_sub(self.sent);
+        let take = bytes.len().min(room);
+        self.pending.extend_from_slice(&bytes[..take]);
+        self.sent += take;
+        // Отдать всё, что уже складывается в UTF-8: корректный префикс как
+        // есть, битую последовательность — U+FFFD; неполный хвост ждёт.
+        let mut out = String::new();
+        let mut start = 0;
+        loop {
+            match std::str::from_utf8(&self.pending[start..]) {
+                Ok(text) => {
+                    out.push_str(text);
+                    start = self.pending.len();
+                    break;
+                }
+                Err(error) => {
+                    let valid = start + error.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&self.pending[start..valid]));
+                    match error.error_len() {
+                        Some(bad) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            start = valid + bad;
+                        }
+                        None => {
+                            start = valid;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending.drain(..start);
+        if !out.is_empty() {
+            (self.sink)(&out);
+        }
+        if take < bytes.len() {
+            self.flush();
+            (self.sink)(STREAM_TRUNCATED);
+            self.truncated = true;
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            (self.sink)(&String::from_utf8_lossy(&self.pending));
+            self.pending.clear();
+        }
     }
 }
 
@@ -483,6 +588,74 @@ mod tests {
         BashTool::new()
             .execute(input, &ToolCtx::new(dir.path()))
             .await
+    }
+
+    /// Приёмник, копящий куски стрима.
+    fn collecting_sink() -> (OutputSink, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = std::sync::Arc::clone(&chunks);
+        let sink: OutputSink = std::sync::Arc::new(move |chunk: &str| {
+            store.lock().unwrap().push(chunk.to_string());
+        });
+        (sink, chunks)
+    }
+
+    /// Многобайтовый символ, разрезанный краем чтения, не превращается в
+    /// U+FFFD; битый байт — превращается, соседние символы целы.
+    #[test]
+    fn stream_keeps_utf8_across_reads_and_replaces_bad_bytes() {
+        let (sink, chunks) = collecting_sink();
+        let mut stream = StreamOut::new(&sink);
+        let word = "привет".as_bytes();
+        stream.push(&word[..3]); // «п» и половина «р»
+        stream.push(&word[3..]);
+        stream.push(b"a\xffb");
+        stream.push(&"ж".as_bytes()[..1]);
+        stream.flush();
+        let text: String = chunks.lock().unwrap().concat();
+        assert_eq!(text, "привет".to_string() + "a\u{fffd}b" + "\u{fffd}");
+        assert_eq!(chunks.lock().unwrap()[0], "п", "половина «р» ждала");
+    }
+
+    /// Стрим одного вызова ограничен MAX_STREAM_BYTES и кончается маркером.
+    #[test]
+    fn stream_is_capped_with_a_marker() {
+        let (sink, chunks) = collecting_sink();
+        let mut stream = StreamOut::new(&sink);
+        let block = vec![b'x'; 300_000];
+        for _ in 0..5 {
+            stream.push(&block);
+        }
+        stream.flush();
+        let text: String = chunks.lock().unwrap().concat();
+        assert!(
+            text.ends_with(STREAM_TRUNCATED),
+            "{}",
+            &text[text.len() - 80..]
+        );
+        assert_eq!(text.len(), MAX_STREAM_BYTES + STREAM_TRUNCATED.len());
+    }
+
+    /// `bash` с приёмником стримит вывод: склеенные куски — тот же текст, что
+    /// в результате; без приёмника всё как раньше.
+    #[tokio::test]
+    async fn bash_streams_output_to_the_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, chunks) = collecting_sink();
+        let output = BashTool::new()
+            .execute(
+                json!({"command": "printf 'один\\n'; sleep 0.2; printf 'два\\n'"}),
+                &ToolCtx::new(dir.path()).with_output(sink),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(output.content, "один\nдва");
+        let chunks = chunks.lock().unwrap().clone();
+        assert_eq!(chunks.concat(), "один\nдва\n");
+        assert!(
+            chunks.len() >= 2,
+            "вывод пришёл кусками по мере записи: {chunks:?}"
+        );
     }
 
     /// Жив ли процесс: `kill -0` не шлёт сигнал, только проверяет.
@@ -570,7 +743,7 @@ mod tests {
         async fn capture(input: &[u8], cap: OutputCap) -> String {
             let mut reader = input;
             let mut captured = Captured::default();
-            drain_capped(&mut reader, &mut captured, cap).await;
+            drain_capped(&mut reader, &mut captured, cap, None).await;
             captured.render()
         }
 

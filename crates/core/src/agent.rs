@@ -990,6 +990,7 @@ impl AgentLoop {
         // свежая просьба пользователя тут же уехала бы в скрытые.
         if let Threshold::Interrupted = self.compact_on_threshold(&turn_cancel).await {
             let reason = StopReason::Cancelled;
+            self.drop_deferred_input();
             self.emit(Event::TurnFinished { reason });
             self.record(SessionItem::turn_finished(turn_id.as_str(), reason));
             return;
@@ -998,9 +999,40 @@ impl AgentLoop {
         self.push_message(Message::user(text));
 
         let reason = self.sample_loop(&turn_cancel).await;
+        if reason == StopReason::Cancelled {
+            self.drop_deferred_input();
+        }
 
         self.emit(Event::TurnFinished { reason });
         self.record(SessionItem::turn_finished(turn_id.as_str(), reason));
+    }
+
+    /// Прерывание значит «стоп»: ввод, присланный посреди хода и отложенный
+    /// в буфер команд, не запускается следующим ходом сам — он сбрасывается,
+    /// а фронтенд узнаёт об этом [`Event::Warning`] (решать, отправлять ли
+    /// снова, — человеку). Аппрувы прерванного хода тоже больше не нужны.
+    fn drop_deferred_input(&mut self) {
+        let before = self.ops.pending.len();
+        let mut dropped_inputs = 0;
+        self.ops.pending.retain(|op| match op {
+            Op::UserInput { .. } => {
+                dropped_inputs += 1;
+                false
+            }
+            Op::Approve { .. } => false,
+            Op::Interrupt | Op::Compact => true,
+        });
+        if before != self.ops.pending.len() {
+            tracing::debug!(
+                dropped = before - self.ops.pending.len(),
+                "буфер команд прерванного хода сброшен"
+            );
+        }
+        if dropped_inputs > 0 {
+            self.emit(Event::Warning {
+                message: format!("ход прерван: отложенный ввод ({dropped_inputs}) не отправлен"),
+            });
+        }
     }
 
     /// Ручная компакция вне хода ([`Op::Compact`]).
@@ -1325,7 +1357,18 @@ impl AgentLoop {
                 input: call.input.clone(),
             });
 
-            let ctx = ToolCtx::with_cancel(self.config.cwd.clone(), turn_cancel.child_token());
+            // Промежуточный вывод (`bash`) — наружу событиями по мере чтения;
+            // в историю и сессию идёт только итоговый результат.
+            let events = self.events.clone();
+            let output_id = call.id.clone();
+            let sink: crate::tools::OutputSink = Arc::new(move |chunk: &str| {
+                let _ = events.send(Event::ToolCallOutput {
+                    id: output_id.clone(),
+                    chunk: chunk.to_string(),
+                });
+            });
+            let ctx = ToolCtx::with_cancel(self.config.cwd.clone(), turn_cancel.child_token())
+                .with_output(sink);
             let execution = self.registry.execute(&call.name, call.input.clone(), &ctx);
             let (output, mut cancelled) =
                 race_ops_awaiting(execution, &mut self.ops, turn_cancel).await;
@@ -1987,6 +2030,53 @@ mod tests {
         assert_eq!(history[0], Message::user("длинная задача"));
         assert_eq!(history[1], Message::user("а теперь просто ответь"));
         assert_eq!(history[2], Message::assistant("продолжаю"));
+    }
+
+    /// Ввод, присланный посреди хода, лежит в буфере ядра; прерывание его
+    /// сбрасывает (с предупреждением), а не запускает следующим ходом.
+    #[tokio::test]
+    async fn interrupt_drops_input_buffered_during_the_turn() {
+        let mut harness = Harness::new(
+            vec![
+                Script::Hang(vec![StreamChunk::TextDelta("думаю".into())]),
+                text_script("ответ на третье"),
+            ],
+            PermissionPolicy::Yolo,
+            DEFAULT_MAX_TURNS,
+        )
+        .await;
+
+        harness.submit(Op::user_input("первое"));
+        assert!(matches!(
+            harness.next_event().await,
+            Event::TurnStarted { .. }
+        ));
+        assert!(matches!(
+            harness.next_event().await,
+            Event::TextDelta { .. }
+        ));
+
+        harness.submit(Op::user_input("второе, посреди хода"));
+        harness.submit(Op::Interrupt);
+        let rest = harness.drain_turn().await;
+        assert_eq!(stop_reason(&rest), StopReason::Cancelled);
+        assert!(
+            rest.iter().any(|e| matches!(
+                e,
+                Event::Warning { message } if message.contains("отложенный ввод (1)")
+            )),
+            "{rest:?}"
+        );
+
+        let events = harness.turn("третье").await;
+        assert_eq!(stop_reason(&events), StopReason::Completed);
+
+        let items = harness.finish().await;
+        let history = messages(&items);
+        assert_eq!(history.len(), 3, "{history:?}");
+        assert_eq!(history[0], Message::user("первое"));
+        assert_eq!(history[1], Message::user("третье"));
+        assert_eq!(history[2], Message::assistant("ответ на третье"));
     }
 
     /// Внешняя отмена через корневой токен — тот же путь, что `Op::Interrupt`.
@@ -2780,6 +2870,40 @@ mod tests {
 
     fn bash_script(id: &str, command: &str) -> Script {
         tools_script("", &[(id, "bash", json!({"command": command}))])
+    }
+
+    /// Вывод `bash` идёт наружу `ToolCallOutput` между `Started` и
+    /// `Finished` своего вызова; в историю попадает только итог.
+    #[tokio::test]
+    async fn bash_output_is_streamed_as_tool_call_output_events() {
+        let mut harness = Harness::new(
+            vec![
+                bash_script("call_1", "printf 'строка\\n'"),
+                text_script("ок"),
+            ],
+            PermissionPolicy::Yolo,
+            DEFAULT_MAX_TURNS,
+        )
+        .await;
+        let events = harness.turn("запусти").await;
+        let position = |pred: &dyn Fn(&Event) -> bool| events.iter().position(pred).unwrap();
+        let started = position(&|e| matches!(e, Event::ToolCallStarted { .. }));
+        let finished = position(&|e| matches!(e, Event::ToolCallFinished { .. }));
+        let streamed: String = events[started..finished]
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolCallOutput { id, chunk } if id == "call_1" => Some(chunk.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "строка\n");
+        assert!(
+            !events[finished..]
+                .iter()
+                .any(|e| matches!(e, Event::ToolCallOutput { .. })),
+            "после Finished вывода нет"
+        );
+        harness.finish().await;
     }
 
     /// `n` подряд записей `a.py` с разным содержимым (`call_1`…`call_n`).

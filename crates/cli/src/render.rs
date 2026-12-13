@@ -137,13 +137,11 @@ pub fn render(event: &Event, opts: RenderOptions) -> Option<String> {
             }
         }
 
-        Event::ToolCallOutput { chunk, .. } => {
-            if opts.text_only {
-                None
-            } else {
-                Some(opts.paint(DIM, chunk))
-            }
-        }
+        // Живой вывод тула — для TUI и ACP. CLI его не печатает: stderr -p
+        // разбирает телеметрия бенча (строка `[agent] …` из вывода команды
+        // засчиталась бы как срабатывание), а итог тула и так виден строкой
+        // `✓`/`✗`.
+        Event::ToolCallOutput { .. } => None,
 
         Event::ToolCallFinished {
             content, is_error, ..
@@ -447,7 +445,8 @@ mod tests {
     fn interactive_stream_shows_text_and_tool_lines() {
         assert_eq!(
             rendered(&scripted_turn(), interactive()),
-            "Смотрю файлы.\n→ bash {\"command\":\"ls\"}\nsrc\n✓\n"
+            "Смотрю файлы.\n→ bash {\"command\":\"ls\"}\n✓\n",
+            "живой вывод тула CLI не печатает"
         );
     }
 
