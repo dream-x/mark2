@@ -517,10 +517,75 @@ class ProxyTest(CredsCase):
         conn.close()
         self.assertEqual(FakeUpstream.seen, [])
 
+    def test_request_params_are_logged_only_when_asked(self):
+        self.write_creds(access="access-fresh", expires_in_ms=600_000)
+        body = json.dumps(
+            {"model": "qwen3.8-max", "temperature": 0.2, "messages": [{"content": "hidden"}]}
+        ).encode()
+        for enabled in (False, True):
+            self.httpd.log_params = enabled
+            lines = []
+            with mock.patch.object(proxy, "log", lines.append):
+                conn, resp = self.request(
+                    "POST", "/v1/chat/completions", body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp.read()
+                conn.close()
+                deadline = time.monotonic() + 2
+                while not lines and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            access = [line for line in lines if "/v1/chat/completions" in line]
+            self.assertEqual(len(access), 1, lines)
+            self.assertNotIn("hidden", access[0])
+            if enabled:
+                self.assertIn('"temperature": 0.2', access[0])
+                self.assertIn('"messages": 1', access[0])
+            else:
+                self.assertNotIn("params", access[0])
+
     def test_unknown_path_is_404(self):
         conn, resp = self.request("GET", "/models")
         self.assertEqual(resp.status, 404)
         conn.close()
+
+
+class RequestParamsTest(unittest.TestCase):
+    def test_only_generation_params_and_counts(self):
+        body = json.dumps(
+            {
+                "model": "qwen3.8-max",
+                "stream": True,
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "reasoning_effort": "high",
+                "thinking": {"type": "enabled", "budget_tokens": 2048, "nested": {"x": 1}},
+                "messages": [{"role": "user", "content": "SECRET PROMPT"}] * 3,
+                "tools": [{"type": "function", "function": {"name": "bash"}}],
+                "extra_body": {"enable_thinking": True, "other": "x"},
+                "user": "someone",
+            }
+        ).encode()
+        params = proxy.request_params(body)
+        self.assertEqual(
+            params,
+            {
+                "model": "qwen3.8-max",
+                "stream": True,
+                "temperature": 0.0,
+                "max_tokens": 4096,
+                "reasoning_effort": "high",
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+                "messages": 3,
+                "tools": 1,
+                "extra_body.enable_thinking": True,
+            },
+        )
+        self.assertNotIn("SECRET", json.dumps(params))
+
+    def test_non_json_is_none(self):
+        self.assertIsNone(proxy.request_params(b"not json"))
+        self.assertIsNone(proxy.request_params(b"[1, 2]"))
 
 
 class CliTest(unittest.TestCase):

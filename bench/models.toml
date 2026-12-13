@@ -142,14 +142,6 @@ model = "mimo-v2.6:9b"
 base_url = "http://localhost:11434/v1"
 timeout_multiplier = 1.5
 
-# Ornith-1.5 35B-A3B (ornith.ai, авг–окт 2026): MoE, tools+thinking, 256K.
-# Затянута 2026-11-05 как «свежая кодерская», смоук через mark2 чистый.
-[[models]]
-alias = "ornith35"
-model = "ornith-1.5:35b"
-base_url = "http://localhost:11434/v1"
-timeout_multiplier = 2.0
-
 # Бесплатная облачная агентная модель Reflection (проверена 2026-11-03).
 [[models]]
 alias = "beam"
@@ -159,6 +151,8 @@ timeout_multiplier = 2.0
 
 # --- Z.ai Coding Plan (подписка; ключ — только имя env-переменной). ---
 # glm-5.3-flashx в план не входит (код 1311, проверено 2026-11-04).
+# glm52 убран 2026-12-13: с 2026-11-05 Z.ai маршрутизирует glm-5.2 в 5.3,
+# старые числа невоспроизводимы; ornith35 убран тогда же (в матрицу не вошла).
 [[models]]
 alias = "glm53"
 model = "glm-5.3"
@@ -169,13 +163,6 @@ timeout_multiplier = 2.5
 [[models]]
 alias = "glm53-flash"
 model = "glm-5.3-flash"
-base_url = "https://api.z.ai/api/coding/paas/v4"
-api_key_env = "ZAI_API_KEY"
-timeout_multiplier = 2.5
-
-[[models]]
-alias = "glm52"
-model = "glm-5.2"
 base_url = "https://api.z.ai/api/coding/paas/v4"
 api_key_env = "ZAI_API_KEY"
 timeout_multiplier = 2.5

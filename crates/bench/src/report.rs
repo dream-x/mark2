@@ -27,6 +27,10 @@ pub fn render_report(results: &Results) -> String {
     out.push_str(&format!("- задачи: `{}`\n", results.config.tasks_dir));
     out.push_str(&format!("- модели: `{}`\n", results.config.models_file));
     out.push_str(&format!("- повторов: {}\n", repeats_summary(results)));
+    out.push_str(&format!(
+        "- температура: {}\n",
+        temperature_summary(results)
+    ));
     if !results.config.agent_overrides.is_empty() {
         let overrides: Vec<String> = results
             .config
@@ -50,6 +54,48 @@ pub fn render_report(results: &Results) -> String {
     out.push_str(&render_anomalies(results));
 
     out
+}
+
+/// Строка про температуру сэмплинга: при t=0 «2/2 fail» — два повтора одного
+/// жадного выбора, а не два независимых провала, поэтому сравнивать колонки
+/// можно только при выровненной температуре. Значение — из `--agent-override`
+/// (оно перекрывает базу), иначе из базы ранера. Для `--mark2`, который не
+/// бинарь `mark2` (шим чужого харнесса), ранерная температура до модели не
+/// доходит — так и пишется.
+fn temperature_summary(results: &Results) -> String {
+    let from_override = results
+        .config
+        .agent_overrides
+        .iter()
+        .find_map(|line| temperature_value(line));
+    let value = from_override.clone().or_else(|| {
+        results
+            .config
+            .project_config
+            .lines()
+            .find_map(temperature_value)
+    });
+    let source = if from_override.is_some() {
+        "--agent-override"
+    } else {
+        "база ранера"
+    };
+    let shim = std::path::Path::new(&results.config.mark2)
+        .file_name()
+        .is_some_and(|name| name != "mark2");
+    match (value, shim) {
+        (_, true) => "дефолт чужого харнесса (шим, `temperature` ранера до модели не \
+                      доходит) — с колонками mark2 не выровнено"
+            .to_string(),
+        (Some(value), false) => format!("{value} ({source})"),
+        (None, false) => "дефолт сервера модели (не задана)".to_string(),
+    }
+}
+
+/// Значение `temperature` из строки TOML `temperature = X`.
+fn temperature_value(line: &str) -> Option<String> {
+    let (key, value) = line.split_once('=')?;
+    (key.trim() == "temperature").then(|| value.trim().to_string())
 }
 
 /// Строка про повторы: откуда взялось число.
@@ -770,6 +816,23 @@ mod tests {
 
     /// Прогон с абляцией отличим по шапке; без неё строки нет вовсе (снапшот
     /// прежний).
+    #[test]
+    fn header_says_which_temperature_the_column_ran_at() {
+        let mut results = fixture();
+        assert!(render_report(&results).contains("- температура: 0.0 (база ранера)\n"));
+
+        results.config.agent_overrides = vec!["temperature = 0.6".into()];
+        assert!(render_report(&results).contains("- температура: 0.6 (--agent-override)\n"));
+
+        results.config.agent_overrides.clear();
+        results.config.project_config = "[agent]\n".into();
+        assert!(render_report(&results).contains("дефолт сервера модели"));
+
+        results.config.mark2 = "/x/bench/shims/mark2-qwc-shim.sh".into();
+        let report = render_report(&results);
+        assert!(report.contains("дефолт чужого харнесса"), "{report}");
+    }
+
     #[test]
     fn header_lists_agent_overrides_only_when_there_are_any() {
         let mut results = fixture();

@@ -11,6 +11,10 @@
     python3 bench/shims/qwen-subscription-proxy.py --port 8092
     mark2 --base-url http://127.0.0.1:8092/v1 --model qwen3.8-max ...
 
+`--log-request-params` дописывает к строке лога каждого запроса параметры
+генерации (модель, thinking, сэмплинг, max_tokens; сообщения и тулы — только
+числом) — чтобы сравнить, с чем ходят к одной модели разные харнессы.
+
 Обновление токена повторяет протокол Qwen Code 0.27.2 (QwenSubscriptionSession
 в chunks/chunk-N3AKLLXG.js), чтобы параллельно работающий `qwen` не разлогинил
 пользователя и не было двух refresh одним refresh_token:
@@ -89,6 +93,60 @@ CLIENT_SKIP = HOP_BY_HOP | {
 }
 
 _log_lock = threading.Lock()
+
+# Параметры генерации, которые --log-request-params пишет в лог: по ним
+# сравнивают запросы разных харнессов к одной модели (thinking, бюджеты,
+# сэмплинг). Сообщения, тексты тулов и прочее содержимое не пишутся никогда.
+LOGGED_PARAMS = (
+    "model",
+    "stream",
+    "temperature",
+    "top_p",
+    "top_k",
+    "max_tokens",
+    "max_completion_tokens",
+    "reasoning_effort",
+    "enable_thinking",
+    "thinking_budget",
+    "thinking",
+    "parallel_tool_calls",
+    "tool_choice",
+)
+
+
+def request_params(body):
+    """Сводка параметров генерации JSON-тела запроса для лога; None — не JSON-объект.
+
+    Скаляры — как есть, `thinking` (объект) — только его скалярные поля;
+    `messages` и `tools` — только количеством, без содержимого.
+    """
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for key in LOGGED_PARAMS:
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, dict):
+            value = {
+                k: v for k, v in value.items() if isinstance(v, (str, int, float, bool))
+            }
+        elif not isinstance(value, (str, int, float, bool)) and value is not None:
+            continue
+        out[key] = value
+    for key in ("messages", "tools"):
+        if isinstance(data.get(key), list):
+            out[key] = len(data[key])
+    extra = data.get("extra_body")
+    if isinstance(extra, dict):
+        for key in ("enable_thinking", "thinking_budget", "reasoning_effort"):
+            if isinstance(extra.get(key), (str, int, float, bool)):
+                out[f"extra_body.{key}"] = extra[key]
+    return out
 
 
 def log(message):
@@ -564,6 +622,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         target = upstream.base_path + path[len("/v1") :] + (f"?{query}" if query else "")
         body = self._read_body()
         headers = self._client_headers()
+        if self.server.log_params and body:
+            params = request_params(body)
+            if params is not None:
+                notes.append("params " + json.dumps(params, ensure_ascii=False, sort_keys=True))
 
         creds = self.server.creds
         token = creds.access_token()
@@ -699,6 +761,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 class ProxyHTTPD(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # --log-request-params: писать параметры генерации запросов в лог.
+    log_params = False
 
 
 def parse_args(argv=None):
@@ -716,6 +780,12 @@ def parse_args(argv=None):
         help="upstream socket timeout, s (applies to each read, so long streams are fine)",
     )
     p.add_argument("--user-agent", default=default_user_agent())
+    p.add_argument(
+        "--log-request-params",
+        action="store_true",
+        help="log generation parameters of each request (model, thinking, sampling, "
+        "max_tokens; messages/tools by count only) to compare harnesses",
+    )
     return p.parse_args(argv)
 
 
@@ -733,6 +803,7 @@ def main(argv=None):
     httpd = ProxyHTTPD((args.host, args.port), ProxyHandler)
     httpd.creds = creds
     httpd.upstream = upstream
+    httpd.log_params = args.log_request_params
 
     stop = threading.Event()
 
