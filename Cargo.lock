@@ -1394,6 +1394,7 @@ dependencies = [
  "mark2-core",
  "mark2-providers",
  "ratatui",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

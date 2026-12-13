@@ -60,6 +60,20 @@ llama-server --jinja -m model.gguf --port 8081 &
 
 Окно подтверждения показывает тот же текст, что `y/N` интерактивного режима (одобряемое — целиком, управляющие символы экранированы), длинный вопрос листается ↑↓; первые 0,4 с после его появления клавиши не принимаются — хвост набираемого текста не разрешит тул. Колесо мыши захватывается TUI, выделение текста — с Shift (в iTerm2 — с Option). Логи `RUST_LOG` в TUI пишутся только в перенаправленный stderr: `RUST_LOG=mark2=debug mark2 2>mark2.log`.
 
+### ACP — агент для редактора
+
+`mark2 --acp` говорит [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC по stdio): редактор — фронтенд, mark2 — агент. Zed, `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "mark2": { "command": "mark2", "args": ["--acp", "--model", "qwen3.5:9b"] }
+  }
+}
+```
+
+Рабочую директорию задаёт редактор на каждую сессию; конфиг — её `.mark2.toml` и пользовательский, флаги запуска старше. Поддержано: `session/new`, `session/prompt` (текст, вложенный контекст, ссылки на файлы), `session/cancel`, `session/load` (сессии — те же JSONL, `sessionId` — uuid файла), подтверждения через `session/request_permission` (разрешить раз, разрешить тул до конца сессии, запретить), карточки тулов с диффом правок и живым выводом `bash`, команды `/compact` и `/clear`. MCP-серверы редактора не подключаются; тулы исполняются локально, а не через `fs/*`/`terminal/*` клиента.
+
 ### Docker
 
 Образ публикуется в GitHub Container Registry по тегу релиза (`v0.2.0` → `ghcr.io/dream-x/mark2:0.2.0`, `:0.2`, `:latest`; linux/amd64 и linux/arm64). Внутри — `mark2`, `bash` и `git`; модель — снаружи, а `localhost` контейнера — не хост, поэтому сервер на хосте указывается через `host.docker.internal` (в Linux — с `--add-host=host.docker.internal:host-gateway`):
@@ -180,5 +194,5 @@ Append-only JSONL в `~/.mark2/sessions/YYYY/MM/DD/*.jsonl`: meta, все соо
 
 - **Фаза 2 — надёжность на локалках**: финальный ответ из reasoning-канала (есть), замер KV-кэша, grammar-constrained args, toolshim для моделей без tool calling, бенчмарк (есть)
 - **Фаза 3 — контур верификации**: post-edit сенсор (есть, см. выше), хуки, resume, steering, инкрементальная суммаризация
-- **Фаза 4 — экосистема**: MCP-клиент, Anthropic-провайдер, ACP-адаптер (Zed/JetBrains/neovim как фронтенды)
+- **Фаза 4 — экосистема**: MCP-клиент, Anthropic-провайдер, ACP-адаптер (есть: `mark2 --acp`)
 - **Фаза 5 — изоляция**: песочница (Seatbelt/Landlock), субагенты, TUI (MVP есть: `mark2` без задачи)

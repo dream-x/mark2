@@ -397,6 +397,34 @@ pub fn find_latest(base_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Файл сессии по её идентификатору (uuid в имени файла,
+/// `<unix_ts>-<uuid>.jsonl`), от новых дней к старым. Идентификатор не uuid —
+/// `None`: так в путь не попадает произвольная строка снаружи (ACP-клиент).
+pub fn find_by_id(base_dir: &Path, id: &str) -> Option<PathBuf> {
+    let id = Uuid::parse_str(id).ok()?;
+    let suffix = format!("-{id}.jsonl");
+    for year in sorted_desc(base_dir, |name| name.len() == 4) {
+        for month in sorted_desc(&year, |name| name.len() == 2) {
+            for day in sorted_desc(&month, |name| name.len() == 2) {
+                let found = std::fs::read_dir(&day)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.ends_with(&suffix))
+                    });
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Поддиректории с числовыми именами нужной длины, от больших к меньшим.
 fn sorted_desc(dir: &Path, name_ok: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -1131,6 +1159,19 @@ mod tests {
             find_latest(&dir.path().join("нет"), Path::new("/work")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn find_by_id_locates_the_file_and_rejects_non_uuids() {
+        let dir = TempDir::new();
+        let meta = meta();
+        let id = meta.id.clone();
+        let recorder = SessionRecorder::create(dir.path(), meta).await.unwrap();
+        let path = recorder.path().to_path_buf();
+        recorder.close().await;
+        assert_eq!(find_by_id(dir.path(), &id), Some(path));
+        assert_eq!(find_by_id(dir.path(), &Uuid::new_v4().to_string()), None);
+        assert_eq!(find_by_id(dir.path(), "../../etc/passwd"), None);
     }
 
     /// Дозапись: шапка не повторяется, новые строки идут в конец.

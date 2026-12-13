@@ -19,6 +19,7 @@
 //! принято у Ctrl+C в шелле). TUI — сессия из многих ходов: выход по желанию
 //! пользователя — `0`, ошибка терминала или ядра — `1`.
 
+mod acp;
 mod interactive;
 mod print;
 mod render;
@@ -127,6 +128,15 @@ pub struct Args {
     /// Продолжить последнюю сессию, начатую в рабочей директории.
     #[arg(long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,
+
+    /// Агент для редактора по Agent Client Protocol: JSON-RPC по stdio
+    /// (Zed: `"command": "mark2", "args": ["--acp"]`). Рабочую директорию
+    /// задаёт клиент на каждую сессию.
+    #[arg(
+        long,
+        conflicts_with_all = ["prompt", "print", "tui", "resume", "continue_session", "cwd"]
+    )]
+    pub acp: bool,
 }
 
 /// Чем работает запуск.
@@ -138,6 +148,8 @@ pub enum Mode {
     Interactive,
     /// Полноэкранный многоходовый чат.
     Tui,
+    /// Agent Client Protocol по stdio.
+    Acp,
 }
 
 /// Политика доступа в терминах командной строки.
@@ -213,6 +225,9 @@ impl Args {
     pub fn mode(&self, terminal: bool) -> Result<Mode, clap::Error> {
         use clap::error::ErrorKind;
 
+        if self.acp {
+            return Ok(Mode::Acp);
+        }
         if self.tui {
             if !terminal {
                 return Err(Self::command().error(
@@ -373,12 +388,11 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Собрать агента из флагов и конфига и отдать его фронтенду режима.
-async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
-    let cwd = args.resolve_cwd()?;
-    let config = Config::load(&cwd)?.merge(args.overrides());
-    let opts = args.render_options();
-
+/// Агент для рабочей директории `cwd`, ещё без сессии и истории: слои
+/// конфига этой директории плюс `overrides` (флаги), провайдер, реестр
+/// тулов. Общий путь сборки всех режимов, ACP — на каждую сессию.
+pub(crate) fn build_agent(overrides: Config, cwd: &Path) -> Result<(Agent, String)> {
+    let config = Config::load(cwd)?.merge(overrides);
     let model = config.agent.model.clone().context(
         "не задана модель: укажи --model <id> или model = \"<id>\" в секции [agent] конфига \
          (~/.config/mark2/config.toml или ./.mark2.toml)",
@@ -390,13 +404,6 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
         context_limit = ?settings.context_limit,
         "настройки модели"
     );
-    // До сессии и агента: пустой stdin не должен оставлять за собой журнал.
-    // Блокирующее чтение здесь безвредно — больше в рантайме ничего не идёт.
-    // TUI stdin не читает: это его клавиатура.
-    let prompt = match mode {
-        Mode::Tui => args.prompt.clone(),
-        Mode::Print | Mode::Interactive => Some(args.resolve_prompt(&mut std::io::stdin().lock())?),
-    };
 
     let provider = OpenAiCompatProvider::new(
         config.base_url(),
@@ -406,22 +413,16 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
             slot_id: config.provider.slot_id,
         },
     );
-
-    let resumed = match args.resume_path(&cwd)? {
-        Some(path) => Some(resume(&path, &cwd).await?),
-        None => None,
-    };
-
     let registry = tool_registry(
         settings.edit_strategy,
         config.agent.arg_coercion.unwrap_or(true),
         config.web.fetch_enabled(),
         config.search_base_url().as_deref(),
     )?;
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         Arc::new(provider) as Arc<dyn Provider>,
         registry,
-        agent_config(&config, &model, &cwd, settings),
+        agent_config(&config, &model, cwd, settings),
     );
     if let Some(memory) = agent.memory() {
         tracing::debug!(
@@ -431,6 +432,31 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
             "память в системном промпте"
         );
     }
+    Ok((agent, model))
+}
+
+/// Собрать агента из флагов и конфига и отдать его фронтенду режима.
+async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
+    if mode == Mode::Acp {
+        return run_acp(&args).await;
+    }
+    let cwd = args.resolve_cwd()?;
+    let opts = args.render_options();
+    let (mut agent, model) = build_agent(args.overrides(), &cwd)?;
+
+    // До сессии: пустой stdin не должен оставлять за собой журнал.
+    // Блокирующее чтение здесь безвредно — больше в рантайме ничего не идёт.
+    // TUI stdin не читает: это его клавиатура.
+    let prompt = match mode {
+        Mode::Tui | Mode::Acp => args.prompt.clone(),
+        Mode::Print | Mode::Interactive => Some(args.resolve_prompt(&mut std::io::stdin().lock())?),
+    };
+
+    let resumed = match args.resume_path(&cwd)? {
+        Some(path) => Some(resume(&path, &cwd).await?),
+        None => None,
+    };
+
     // Служебные строки для ленты TUI: там stderr не виден.
     let mut notes = Vec::new();
     let mut history = Vec::new();
@@ -517,11 +543,36 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
             exit_code(interactive::run(&handle, &mut events, opts).await)
         }
         (Mode::Print | Mode::Interactive, None) => unreachable!("PROMPT разобран выше"),
+        (Mode::Acp, _) => unreachable!("ACP разобран в начале run"),
     };
 
     // Ждём, пока агент закроет файл сессии.
     handle.shutdown().await;
     Ok(code)
+}
+
+/// `--acp`: сервер по stdio до EOF; агент собирается на каждую сессию из
+/// конфига её `cwd` и флагов.
+async fn run_acp(args: &Args) -> Result<ExitCode> {
+    let overrides = args.overrides();
+    let sessions_dir = if args.no_session {
+        None
+    } else {
+        match default_base_dir() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                tracing::warn!(%error, "ACP: сессии не пишутся");
+                None
+            }
+        }
+    };
+    let options = acp::Options {
+        build: Arc::new(move |cwd: &Path| build_agent(overrides.clone(), cwd)),
+        sessions_dir,
+        provider: PROVIDER_NAME.to_string(),
+    };
+    acp::serve(tokio::io::stdin(), tokio::io::stdout(), options).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Реестр тулов: базовые (без `web_fetch` при `web_fetch == false` —

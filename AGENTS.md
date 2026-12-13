@@ -3,7 +3,8 @@
 A custom agent harness in Rust: **core library + headless CLI**, tuned for
 running **local models** (llama.cpp / ollama / LM Studio on Apple Silicon).
 The core is UI-agnostic: it accepts `Op` (submission) and streams `Event` — the CLI is the
-first consumer of this channel, the TUI the second; ACP/server will come later. The first
+first consumer of this channel, the TUI the second, ACP (`mark2 --acp`) the third; a server
+mode will come later. The first
 provider is OpenAI-compatible. Plan: `docs/plans/completed/20260824-rust-agent-harness.md`.
 
 ## Structure
@@ -16,6 +17,8 @@ provider is OpenAI-compatible. Plan: `docs/plans/completed/20260824-rust-agent-h
 - `crates/cli` (`mark2-cli`, binary `mark2`) — clap, interactive and `-p` print mode,
   Event stream rendering; `src/tui/` — full-screen chat on ratatui (`App` state is a pure
   function of `Event`/keys, rendering is snapshot-tested with `TestBackend`).
+  `src/acp/` — `mark2 --acp`, Agent Client Protocol over stdio (tested end to end on an
+  in-memory duplex with a real `Agent`).
 - `crates/bench` (`mark2-bench`) — benchmark runner (`bench/STRATEGY.md`): runs the `mark2`
   binary on the tasks in `bench/tasks/`, the verdict comes from the task's `verify.sh`.
 
