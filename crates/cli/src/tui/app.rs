@@ -458,6 +458,10 @@ impl App {
     }
 
     fn finish_turn(&mut self, reason: StopReason) -> Vec<Effect> {
+        // Прерывание могло разминуться с концом хода: ядро уже закрыло ход
+        // сам (`Completed`), а `Interrupt` пришёл к простаивающему ядру и
+        // пропал. Человек всё равно сказал «стоп» — очередь не запускаем.
+        let stop_requested = self.interrupting;
         self.busy = false;
         self.interrupting = false;
         self.approvals.clear();
@@ -472,7 +476,7 @@ impl App {
             ),
             StopReason::Error => self.notice(NoticeKind::Error, "ход завершён с ошибкой"),
         }
-        if reason == StopReason::Cancelled {
+        if reason == StopReason::Cancelled || stop_requested {
             self.return_queue_to_input();
             return Vec::new();
         }
@@ -1269,6 +1273,27 @@ mod tests {
             entry,
             Entry::Notice { text, .. } if text == "ход прерван"
         )));
+    }
+
+    /// Прерывание разминулось с концом хода: ядро закрыло ход как
+    /// `Completed`, а `Interrupt` пропал у простаивающего ядра. Очередь всё
+    /// равно не уходит сама — человек сказал «стоп».
+    #[test]
+    fn interrupt_racing_a_completed_turn_still_holds_the_queue() {
+        let mut app = app();
+        app.submit_text("долгая".into());
+        feed(&mut app, vec![started()]);
+        app.submit_text("уточнение".into());
+
+        assert_eq!(
+            app.on_terminal_event(key(KeyCode::Esc), later()),
+            [Effect::Submit(Op::Interrupt)]
+        );
+        assert!(feed(&mut app, vec![finished(StopReason::Completed)]).is_empty());
+        assert!(!app.busy);
+        assert!(!app.interrupting);
+        assert!(app.queue.is_empty());
+        assert_eq!(app.input.text(), "уточнение");
     }
 
     /// Второй ход после `TurnFinished`: поле снова отправляет сразу.

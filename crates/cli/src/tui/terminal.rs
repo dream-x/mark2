@@ -8,9 +8,13 @@
 //! пути выхода:
 //!
 //! * обычный выход и ошибка — `Drop` у [`TerminalGuard`];
-//! * паника в любом потоке — panic hook, поставленный при входе: сначала
+//! * паника в потоке TUI — panic hook, поставленный при входе: сначала
 //!   восстановить терминал, потом отдать панику прежнему hook'у, чтобы её
-//!   текст напечатался уже в нормальный экран;
+//!   текст напечатался уже в нормальный экран. Паника в чужом потоке
+//!   (задача tokio, чей `JoinHandle` её поймает) терминал не трогает: она
+//!   может быть пережита, а сеанс TUI — нет, если бы hook его свернул.
+//!   Смертельная паника чужого потока до TUI всё равно дойдёт — ядро
+//!   закроет канал событий, цикл выйдет, и восстановит `Drop`;
 //! * SIGTERM/SIGHUP/SIGINT — их ловит цикл TUI и выходит штатно
 //!   ([`super::run`]).
 //!
@@ -18,8 +22,9 @@
 //! пишет, так что hook и `Drop` друг другу не мешают.
 
 use std::io::{self, Write};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
+use std::thread::{self, ThreadId};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -31,6 +36,10 @@ use crossterm::{cursor, execute};
 
 /// Терминал сейчас в полноэкранном режиме TUI.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Поток, который вошёл в полноэкранный режим: только его паника
+/// восстанавливает терминал из hook'а.
+static OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
 
 /// Panic hook ставится один раз за процесс.
 static HOOK: Once = Once::new();
@@ -47,7 +56,7 @@ impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         install_panic_hook();
         enable_raw_mode()?;
-        ACTIVE.store(true, Ordering::SeqCst);
+        mark_active_here();
         let entered = execute!(
             io::stdout(),
             EnterAlternateScreen,
@@ -110,12 +119,30 @@ fn terminal_out() -> Box<dyn Write> {
     }
 }
 
+/// Терминал в полноэкранном режиме, вошёл в него текущий поток.
+fn mark_active_here() {
+    *OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(thread::current().id());
+    ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// Вошёл ли в полноэкранный режим поток `id`.
+fn is_owner(id: ThreadId) -> bool {
+    *OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        == Some(id)
+}
+
 /// Поставить panic hook: восстановить терминал, затем прежний hook.
 fn install_panic_hook() {
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore();
+            if is_owner(thread::current().id()) {
+                restore();
+            }
             previous(info);
         }));
     });
@@ -148,10 +175,20 @@ mod tests {
     #[test]
     fn panic_hook_restores_the_terminal_once() {
         install_panic_hook();
-        ACTIVE.store(true, Ordering::SeqCst);
-        assert!(is_active());
 
-        let panicked = std::thread::spawn(|| panic!("проверка hook'а TUI")).join();
+        // Паника чужого потока (задачу tokio поймает её `JoinHandle`)
+        // сеанс TUI не сворачивает.
+        mark_active_here();
+        let panicked = std::thread::spawn(|| panic!("паника чужого потока")).join();
+        assert!(panicked.is_err());
+        assert!(is_active(), "чужая паника не должна сворачивать TUI");
+
+        // Паника потока, который вошёл в TUI, — восстанавливает.
+        let panicked = std::thread::spawn(|| {
+            mark_active_here();
+            panic!("проверка hook'а TUI");
+        })
+        .join();
         assert!(panicked.is_err());
         assert!(!is_active(), "hook должен был восстановить терминал");
 

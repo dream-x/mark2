@@ -355,6 +355,22 @@ else
 fi
 check "real HOME: update check still skipped" env_is QWEN_CODE_SKIP_UPDATE_CHECK_ONCE true
 
+# --- HOME настоящий, но с «/» на конце: всё ещё ручной запуск ---
+run_home=$real_home/
+run -p --yolo --base-url "$url" --model "$model" -C "$proj" 'Create hello.txt'
+run_home=$sandbox
+check "real HOME with trailing slash: exit 0" code_is 0
+check "real HOME with trailing slash: QWEN_RUNTIME_DIR is not set" \
+    env_unset QWEN_RUNTIME_DIR
+check "real HOME with trailing slash: QWEN_CODE_SYSTEM_DEFAULTS_PATH is not set" \
+    env_unset QWEN_CODE_SYSTEM_DEFAULTS_PATH
+if [ -n "$real_defaults_preexisting" ] || [ ! -e "$real_defaults" ]; then
+    pass "real HOME with trailing slash: no defaults file in the real home"
+else
+    fail "real HOME with trailing slash: no defaults file in the real home (removed it)"
+    rm -f -- "$real_defaults"
+fi
+
 # --- exec: qwen — это сам процесс шима ---
 # По таймауту ранер убивает свой непосредственный дочерний процесс; запусти шим
 # qwen дочерним, а не через exec, убит был бы только шим, а qwen жил бы дальше.

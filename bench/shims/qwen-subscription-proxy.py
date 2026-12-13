@@ -346,7 +346,12 @@ class Credentials:
                         cooldowns = {}
                     cooldowns["refresh"] = now_ms() + delay_ms
                     creds["retryAfter"] = cooldowns
-                    self._write(creds, lock)
+                    try:
+                        self._write(creds, lock)
+                    except (ProxyError, OSError) as write_error:
+                        # Не записали кулдаун — это вторично: клиенту и в лог
+                        # уходит настоящая причина, 429 сервера токенов.
+                        log(f"cannot record refresh cooldown: {write_error}")
             hint = (
                 " — refresh token is no longer valid, sign in again with `qwen` (/auth)"
                 if code == "invalid_grant"
@@ -368,25 +373,40 @@ class Credentials:
             data = None
         if not isinstance(data, dict):
             raise ProxyError("token refresh failed: invalid response")
+        old_tokens = creds["tokens"]
         access = data.get("access_token")
         token_type = data.get("token_type")
         expires_in = data.get("expires_in")
-        new_refresh = data.get("refresh_token") or refresh_token
-        scope = data.get("scope", creds["tokens"].get("scope", ""))
+        # refresh_token к этому моменту уже потрачен: сервер мог выдать новый
+        # (ротация), и старый больше не действует. Поэтому необязательные поля
+        # не роняют обновление — null или чужой тип заменяем прежним
+        # значением (`data.get(k, default)` вернул бы None, а не default).
+        new_refresh = data.get("refresh_token")
+        if not isinstance(new_refresh, str) or not new_refresh:
+            new_refresh = refresh_token
+        scope = data.get("scope")
+        if not isinstance(scope, str):
+            old_scope = old_tokens.get("scope")
+            scope = old_scope if isinstance(old_scope, str) else ""
         # Схема Qwen Code: token_type — строго "Bearer", expires_in > 0. Файл,
         # который не пройдёт её проверку, Qwen Code сочтёт битым — не пишем такой.
         if (
             not isinstance(access, str)
             or not access
-            or not isinstance(token_type, str)
-            or token_type.lower() != "bearer"
+            or (token_type is not None and not isinstance(token_type, str))
+            or (isinstance(token_type, str) and token_type.lower() != "bearer")
             or not isinstance(expires_in, (int, float))
             or isinstance(expires_in, bool)
             or not math.isfinite(expires_in)
             or expires_in <= 0
-            or not isinstance(new_refresh, str)
-            or not isinstance(scope, str)
         ):
+            if new_refresh != refresh_token:
+                # Пару токенов принять нельзя, но новый refresh_token сохранить
+                # обязаны: старый сервер уже отозвал, без нового пользователя
+                # разлогинит. access_token в файле остаётся прежним.
+                creds["tokens"] = {**old_tokens, "refresh_token": new_refresh}
+                self._write(creds, lock)
+                log("token refresh: unusable access token, rotated refresh token kept")
             raise ProxyError("token refresh failed: unexpected response shape")
 
         expires_at = now_ms() + expires_in * 1000
@@ -563,6 +583,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             while True:
                 line = self.rfile.readline(65537)
                 size = int(line.split(b";", 1)[0].strip() or b"x", 16)
+                if size < 0:
+                    # read(-n) читал бы до закрытия соединения.
+                    raise ValueError("negative chunk size")
                 if size == 0:
                     while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
                         pass

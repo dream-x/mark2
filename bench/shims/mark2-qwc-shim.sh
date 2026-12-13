@@ -124,8 +124,14 @@ export QWEN_HOME="$real_home/.qwen"
 #   равно выбрасывается вместе с песочницей.
 #
 # При ручном запуске (HOME настоящий) — поведение Qwen Code по умолчанию.
+# Сравниваются физические пути: HOME=/Users/me/ (с «/» на конце) или через
+# симлинк — тот же настоящий дом, а не песочница.
 sandbox_home=${HOME:-}
-if [ -n "$sandbox_home" ] && [ "$sandbox_home" != "$real_home" ]; then
+same_dir() {
+    [ "$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)" = \
+        "$(CDPATH='' cd -P -- "$2" 2>/dev/null && pwd -P)" ]
+}
+if [ -n "$sandbox_home" ] && ! same_dir "$sandbox_home" "$real_home"; then
     export QWEN_RUNTIME_DIR="$sandbox_home/.qwen"
     defaults=$sandbox_home/qwen-system-defaults.json
     printf '%s\n' '{"general": {"preventSystemSleep": false},' \

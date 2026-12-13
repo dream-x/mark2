@@ -420,7 +420,9 @@ fn draw_approval(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner_width = (area.width as usize).saturating_sub(2).max(1);
     let text = display_text(prompt.trim_start_matches('\n'));
     let rows: Vec<&str> = wrap_text(&text, inner_width);
-    let height = (rows.len() as u16 + 2).min(area.height);
+    // Считаем в usize: в u16 длинный вопрос (`write` показывает файл
+    // целиком) обернулся бы по модулю 65536 или переполнился бы.
+    let height = rows.len().saturating_add(2).min(area.height as usize) as u16;
     let popup = Rect {
         y: area.y + (area.height - height) / 2,
         height,
@@ -653,6 +655,35 @@ mod tests {
             ]
         );
         assert!(!terminal.backend().cursor_visible());
+    }
+
+    /// Вопрос длиннее 65535 строк (`write` показывает файл целиком): высота
+    /// модалки не оборачивается по модулю u16 и не переполняется — модалка
+    /// во весь экран и листается.
+    #[test]
+    fn approval_longer_than_u16_rows_fills_the_screen() {
+        let mut app = app();
+        app.submit_text("x".into());
+        // 65 531 строка команды + «? bash», «command:» и «allow?» = 65 534:
+        // в u16 `+ 2` переполнило бы.
+        let command = "e\n".repeat(65_530) + "e";
+        feed(
+            &mut app,
+            vec![
+                Event::TurnStarted {
+                    turn_id: "t".into(),
+                },
+                Event::ApprovalRequired {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    input: json!({ "command": command }),
+                },
+            ],
+        );
+        let shown = screen(&mut app, 40, 12);
+        assert!(shown[0].starts_with("┌ подтверждение"), "{shown:?}");
+        assert_eq!(app.view.approval_rows, 65_534);
+        assert_eq!(app.view.approval_height, 8);
     }
 
     /// Длинный запрос в маленьком окне: модалка листается, последняя строка

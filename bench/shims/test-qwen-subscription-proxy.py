@@ -40,10 +40,12 @@ def now_ms():
 class FakeOAuth:
     """Подмена urlopen для POST /api/oauth/token."""
 
-    def __init__(self, delay=0.0, error=None):
+    def __init__(self, delay=0.0, error=None, body=None):
         self.calls = []
         self.delay = delay
         self.error = error
+        # Свой ответ сервера токенов (dict) вместо стандартного.
+        self.body = body
         self._lock = threading.Lock()
 
     def __call__(self, request, timeout=None, context=None):
@@ -54,6 +56,8 @@ class FakeOAuth:
         time.sleep(self.delay)
         if self.error is not None:
             raise self.error(request.full_url)
+        if self.body is not None:
+            return _Response(json.dumps(self.body).encode())
         body = json.dumps(
             {
                 "access_token": f"access-new-{n}",
@@ -281,6 +285,49 @@ class RefreshTest(CredsCase):
         self.assertEqual(len(oauth.calls), 1)
         self.assertEqual(self.read_creds()["revision"], "rev-1")
 
+    def test_null_optional_fields_do_not_drop_rotated_tokens(self):
+        self.write_creds()
+        oauth = FakeOAuth(
+            body={
+                "access_token": "access-rot",
+                "refresh_token": "refresh-rot",
+                "token_type": None,
+                "expires_in": 900,
+                "scope": None,
+            }
+        )
+        with mock.patch("urllib.request.urlopen", oauth):
+            self.assertEqual(proxy.Credentials(self.path).access_token(), "access-rot")
+        tokens = self.read_creds()["tokens"]
+        self.assertEqual(tokens["access_token"], "access-rot")
+        self.assertEqual(tokens["refresh_token"], "refresh-rot")
+        self.assertEqual(tokens["token_type"], "Bearer")
+        self.assertEqual(tokens["scope"], "model:invoke profile:read")
+
+    def test_unusable_access_token_still_keeps_rotated_refresh_token(self):
+        self.write_creds()
+        oauth = FakeOAuth(
+            body={"access_token": "", "refresh_token": "refresh-rot", "expires_in": 900}
+        )
+        with mock.patch("urllib.request.urlopen", oauth):
+            with self.assertRaisesRegex(proxy.ProxyError, "unexpected response shape"):
+                proxy.Credentials(self.path).access_token()
+        tokens = self.read_creds()["tokens"]
+        self.assertEqual(tokens["refresh_token"], "refresh-rot")
+        self.assertEqual(tokens["access_token"], "access-old")
+        self.assertFalse(os.path.exists(self.lock_dir))
+
+    def test_429_error_survives_a_failed_cooldown_write(self):
+        self.write_creds()
+        oauth = FakeOAuth(error=http_error(429, {"error": "rate_limited"}, retry_after="30"))
+        creds = proxy.Credentials(self.path)
+        lost = proxy.ProxyError("credentials lock was lost; refusing to write tokens")
+        with mock.patch("urllib.request.urlopen", oauth), mock.patch.object(
+            proxy.Credentials, "_write", side_effect=lost
+        ):
+            with self.assertRaisesRegex(proxy.ProxyError, "HTTP 429 rate_limited"):
+                creds.access_token()
+
     def test_invalid_grant_leaves_file_untouched(self):
         self.write_creds()
         with open(self.path, "rb") as f:
@@ -455,6 +502,19 @@ class ProxyTest(CredsCase):
         self.assertEqual(resp.status, 502)
         self.assertEqual(error["type"], "proxy_error")
         self.assertIn("invalid_grant", error["message"])
+        self.assertEqual(FakeUpstream.seen, [])
+
+    def test_negative_chunk_size_is_400(self):
+        self.write_creds(access="access-fresh", expires_in_ms=600_000)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest("POST", "/v1/chat/completions")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(b"-1\r\nxx\r\n")
+        resp = conn.getresponse()  # не ждёт закрытия соединения клиентом
+        self.assertEqual(resp.status, 400)
+        self.assertIn("negative chunk size", json.loads(resp.read())["error"]["message"])
+        conn.close()
         self.assertEqual(FakeUpstream.seen, [])
 
     def test_unknown_path_is_404(self):
