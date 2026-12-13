@@ -33,10 +33,11 @@
 //! * `max_turns` итераций сэмплинга на ход (`TurnFinished{MaxTurns}`);
 //! * **детектор зацикливания** (`loop_detection`): N-й подряд идентичный
 //!   тул-колл (то же имя, тот же сериализованный `input`) не исполняется —
-//!   модель получает `is_error`-результат «не повторяй, ответь текстом»; на
-//!   2×N-м ход завершается `TurnFinished{Error}` с [`Event::Error`]. Слабые
-//!   локалки умеют найти ответ и затем звать один и тот же `echo` до
-//!   `max_turns`, сжигая весь контекст на каждой итерации;
+//!   модель получает `is_error`-результат «не повторяй, ответь текстом» и
+//!   [`Event::Nudge`] наружу. Ход детектор не останавливает: жёсткий стоп
+//!   на 2×N снят по сигналу из `docs/decisions.md` (ноль срабатываний в
+//!   полных прогонах матрицы) — упрямый повтор кончается `max_turns`, но
+//!   каждый следующий вызов дёшев: он не исполняется;
 //! * **сенсор write-churn** (`write_churn`): N-я подряд успешная запись
 //!   (`write`/`edit`, в любой смеси) в один и тот же путь без единого
 //!   исполненного `bash` между записями исполняется как обычно, но к её
@@ -659,8 +660,6 @@ enum LoopVerdict {
     Run,
     /// Не исполнять: это `repeats`-й идентичный вызов подряд.
     Block { repeats: usize },
-    /// Не исполнять и завершить ход: повторы дошли до жёсткого предела.
-    Abort { repeats: usize },
 }
 
 /// Детектор подряд идущих идентичных тул-коллов.
@@ -703,9 +702,7 @@ impl LoopDetector {
         }
 
         let repeats = self.repeats;
-        if repeats >= 2 * self.threshold {
-            LoopVerdict::Abort { repeats }
-        } else if repeats >= self.threshold {
+        if repeats >= self.threshold {
             LoopVerdict::Block { repeats }
         } else {
             LoopVerdict::Run
@@ -722,11 +719,6 @@ fn repeated_call_result(previous: usize) -> String {
          calling tools."
     )
 }
-
-/// Результат для тул-коллов того же ответа, до которых ход не дошёл, потому
-/// что детектор зацикливания его остановил.
-const LOOP_ABORTED_RESULT: &str =
-    "Not run: the turn was stopped because the same tool call kept repeating.";
 
 /// Текст [`Event::Nudge`] детектора зацикливания — для человека.
 fn loop_nudge_message(name: &str, repeats: usize) -> String {
@@ -905,8 +897,6 @@ enum ToolRound {
     Continue,
     /// Ход прерван пользователем.
     Interrupted,
-    /// Детектор зацикливания упёрся в жёсткий предел.
-    LoopAborted { name: String, repeats: usize },
 }
 
 /// Состояние запущенного агента: всё, что живёт внутри tokio-задачи.
@@ -1232,12 +1222,6 @@ impl AgentLoop {
             {
                 ToolRound::Continue => {}
                 ToolRound::Interrupted => return StopReason::Cancelled,
-                ToolRound::LoopAborted { name, repeats } => {
-                    return self.fail(format!(
-                        "модель зациклилась: {repeats} одинаковых вызовов `{name}` подряд, \
-                         ход остановлен"
-                    ));
-                }
             }
         }
 
@@ -1279,20 +1263,6 @@ impl AgentLoop {
                         loop_nudge_message(&call.name, repeats),
                     );
                     continue;
-                }
-                LoopVerdict::Abort { repeats } => {
-                    let result = repeated_call_result(repeats - 1);
-                    self.finish_tool_call(&mut results, call, result, true);
-                    self.nudge(
-                        call,
-                        Guard::LoopDetection,
-                        loop_nudge_message(&call.name, repeats),
-                    );
-                    round = ToolRound::LoopAborted {
-                        name: call.name.clone(),
-                        repeats,
-                    };
-                    break;
                 }
             }
 
@@ -1402,10 +1372,7 @@ impl AgentLoop {
 
         // Тул-коллы, до которых ход не дошёл, всё равно получают результат:
         // без пары `tool_use` ломает следующий запрос.
-        let unreached = match round {
-            ToolRound::LoopAborted { .. } => LOOP_ABORTED_RESULT.to_string(),
-            _ => permission::interrupted_result(),
-        };
+        let unreached = permission::interrupted_result();
         for call in calls.iter().skip(results.len()) {
             results.push(ContentBlock::tool_error(
                 call.id.as_str(),
@@ -2582,35 +2549,33 @@ mod tests {
         harness.finish().await;
     }
 
-    /// Модель, которая не слушает предупреждений, останавливается на 2×порог:
-    /// ход — `Error`, а не 50 итераций до `max_turns`.
+    /// Модель, которая не слушает предупреждений, ход не роняет: каждый
+    /// повтор после порога не исполняется (дёшево), а ход кончается
+    /// `max_turns`. Жёсткий стоп на 2×порог снят (docs/decisions.md).
     #[tokio::test]
-    async fn endless_identical_calls_stop_the_turn_at_twice_the_threshold() {
+    async fn endless_identical_calls_are_blocked_until_max_turns() {
         // Последний сценарий повторяется бесконечно — как qwen со своим echo.
-        let mut harness = Harness::new(
-            vec![read_a("call_1")],
-            PermissionPolicy::Yolo,
-            DEFAULT_MAX_TURNS,
-        )
-        .await;
+        let mut harness = Harness::new(vec![read_a("call_1")], PermissionPolicy::Yolo, 8).await;
         std::fs::write(harness.path("a.txt"), "port = 4821\n").unwrap();
 
         let events = harness.turn("какой порт?").await;
-        assert_eq!(stop_reason(&events), StopReason::Error);
-        assert_eq!(harness.provider.calls(), 6, "2 × DEFAULT_LOOP_DETECTION");
-        assert_eq!(started_count(&events), 2);
+        assert_eq!(stop_reason(&events), StopReason::MaxTurns);
+        assert_eq!(harness.provider.calls(), 8);
+        assert_eq!(
+            started_count(&events),
+            2,
+            "после порога ничего не исполнялось"
+        );
 
         let errors: Vec<_> = tool_results(&events).iter().map(|r| r.2).collect();
-        assert_eq!(errors, [false, false, true, true, true, true]);
-        assert_eq!(
-            tags(&events).iter().rev().take(2).collect::<Vec<_>>(),
-            ["turn_finished", "error"]
+        assert_eq!(errors, [false, false, true, true, true, true, true, true]);
+        assert_eq!(nudges(&events).len(), 6, "подсказка на каждый повтор");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. })),
+            "детектор больше не роняет ход: {events:?}"
         );
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::Error { message }
-                if message.contains("зациклилась") && message.contains("6") && message.contains("`read`")
-        )));
 
         // Последний tool_use тоже получил парный результат.
         let items = harness.finish().await;
@@ -2619,11 +2584,7 @@ mod tests {
         assert_eq!(last.role, Role::Tool);
         assert_eq!(
             last.content,
-            vec![ContentBlock::tool_error("call_1", repeated_call_result(5))]
-        );
-        assert_eq!(
-            items.last().unwrap(),
-            &SessionItem::turn_finished(turn_id(&items), StopReason::Error)
+            vec![ContentBlock::tool_error("call_1", repeated_call_result(7))]
         );
     }
 
@@ -2683,10 +2644,10 @@ mod tests {
         harness.finish().await;
     }
 
-    /// Повторы внутри одного ответа считаются так же; остановка посреди
-    /// ответа оставляет парный результат и непройденным вызовам.
+    /// Повторы внутри одного ответа считаются так же: заблокированы все
+    /// после порога, а вызов с другими аргументами за ними исполняется.
     #[tokio::test]
-    async fn loop_abort_mid_message_still_pairs_the_remaining_calls() {
+    async fn repeats_inside_one_message_are_blocked_and_the_rest_runs() {
         let mut calls: Vec<(String, &str, Value)> = (1..=4)
             .map(|n| (format!("call_{n}"), "read", json!({"path": "a.txt"})))
             .collect();
@@ -2697,7 +2658,7 @@ mod tests {
             .collect();
 
         let mut harness = Harness::with_config(
-            vec![tools_script("", &calls)],
+            vec![tools_script("", &calls), text_script("готово")],
             AgentConfig::new("mock-model")
                 .with_policy(PermissionPolicy::Yolo)
                 .with_loop_detection(2),
@@ -2707,27 +2668,25 @@ mod tests {
         std::fs::write(harness.path("b.txt"), "b\n").unwrap();
 
         let events = harness.turn("читай").await;
-        assert_eq!(stop_reason(&events), StopReason::Error);
-        assert_eq!(harness.provider.calls(), 1);
-        assert_eq!(started_count(&events), 1, "порог 2: исполнен только первый");
+        assert_eq!(stop_reason(&events), StopReason::Completed);
+        assert_eq!(started_count(&events), 2, "порог 2: первый и call_5");
 
-        let items = harness.finish().await;
-        let history = messages(&items);
-        let last = history.last().unwrap();
-        assert_eq!(last.role, Role::Tool);
-        assert!(matches!(
-            &last.content[0],
-            ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "call_1"
-        ));
+        let results = tool_results(&events);
         assert_eq!(
-            last.content[1..],
+            results
+                .iter()
+                .map(|(id, _, is_error)| (id.as_str(), *is_error))
+                .collect::<Vec<_>>(),
             [
-                ContentBlock::tool_error("call_2", repeated_call_result(1)),
-                ContentBlock::tool_error("call_3", repeated_call_result(2)),
-                ContentBlock::tool_error("call_4", repeated_call_result(3)),
-                ContentBlock::tool_error("call_5", LOOP_ABORTED_RESULT),
+                ("call_1", false),
+                ("call_2", true),
+                ("call_3", true),
+                ("call_4", true),
+                ("call_5", false),
             ]
         );
+        assert_eq!(results[3].1, repeated_call_result(3));
+        harness.finish().await;
     }
 
     #[test]
@@ -2759,7 +2718,8 @@ mod tests {
         );
         assert_eq!(
             detector.observe("cat", &b),
-            LoopVerdict::Abort { repeats: 6 }
+            LoopVerdict::Block { repeats: 6 },
+            "жёсткого стопа больше нет: блокировка продолжается"
         );
 
         // Порядок ключей — часть сериализованного ключа: это другой вызов.
@@ -2779,7 +2739,7 @@ mod tests {
         assert_eq!(one.observe("read", &a), LoopVerdict::Run);
         assert_eq!(one.observe("read", &a), LoopVerdict::Block { repeats: 2 });
         assert_eq!(one.observe("read", &a), LoopVerdict::Block { repeats: 3 });
-        assert_eq!(one.observe("read", &a), LoopVerdict::Abort { repeats: 4 });
+        assert_eq!(one.observe("read", &a), LoopVerdict::Block { repeats: 4 });
     }
 
     // ───────────────────────── сенсор write-churn ─────────────────────────
