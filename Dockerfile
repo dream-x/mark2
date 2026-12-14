@@ -16,7 +16,8 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 1000 mark2
+    && useradd --create-home --uid 1000 mark2 \
+    && install -d -o mark2 -g mark2 /home/mark2/.mark2
 COPY --from=build /out/mark2 /usr/local/bin/mark2
 COPY --chmod=755 deploy/mark2-entrypoint.sh /usr/local/bin/mark2-entrypoint
 USER mark2

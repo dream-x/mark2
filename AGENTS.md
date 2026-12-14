@@ -31,8 +31,9 @@ in via `dep.workspace = true`, no crate-local versions.
 - Run: `cargo run -q -p mark2-cli -- "задача"`; TUI: `cargo run -q -p mark2-cli` with no
   prompt in a terminal (or `--tui`)
 - Full verification: `scripts/check.sh` runs tests, lint, and offline CLI e2e.
-  Install Node.js and run `sh bench/uitest/bootstrap.sh` once for viewer and browser tests.
-  Missing prerequisites produce UNAVAILABLE (77).
+  Python 3 is required, including for the OTLP fixture in `cargo test`. Install Node.js
+  and run `sh bench/uitest/bootstrap.sh` once for viewer and browser tests. Missing Node.js
+  or an absent or stale browser environment yields UNAVAILABLE (77) if no stage fails.
   `--live` also exercises the configured local model.
 - Pre-commit check:
   `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
