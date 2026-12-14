@@ -935,6 +935,7 @@ pub(crate) mod tests {
             );
             assert_eq!(task.uitest_env, baseline.uitest_env, "{name}");
             assert_eq!(task.uitest_dir(), baseline.uitest_dir(), "{name}");
+            assert_eq!(task.post_edit, baseline.post_edit, "{name}");
             assert_eq!(task.tags, ["project"], "{name}");
             assert!(task.setup_dir().is_none(), "{name} стартует с пустой cwd");
         }

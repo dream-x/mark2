@@ -11,9 +11,11 @@
 //!
 //! Главный инвариант: **новый тул по умолчанию заперт, свободу надо заслужить
 //! явной записью в [`READ_ONLY_TOOLS`]**. Без гейта проходят только тулы из
-//! этого allowlist (`read`, `grep`); всё остальное в `ask_writes` спрашивает
-//! пользователя, а в `read_only` получает отказ. Тул, добавленный в реестр и
-//! забытый здесь, не получает свободу молча — он упирается в гейт.
+//! этого allowlist (`read`, `grep`, `skill`); всё остальное в `ask_writes`
+//! спрашивает пользователя, а в `read_only` получает отказ. Тул, добавленный в
+//! реестр и забытый здесь, не получает свободу молча — он упирается в гейт.
+//! `skill` в allowlist потому, что диска не трогает вовсе: тела скиллов
+//! прочитаны при сборке агента ([`crate::skills`]) и отдаются из памяти.
 //!
 //! Гейтованные тулы, известные политике, разложены по двум спискам — ради
 //! точных формулировок отказа и разметки промпта, а не ради самого гейта.
@@ -31,10 +33,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Тулы, которым политика доверяет без вопросов: только читают внутри cwd и
-/// ни диск, ни сеть не трогают. Это allowlist: всё, чего здесь нет, стоит за
-/// гейтом, и новый тул становится свободным только явной записью сюда.
-pub const READ_ONLY_TOOLS: [&str; 2] = ["read", "grep"];
+/// Тулы, которым политика доверяет без вопросов: только читают внутри cwd
+/// (`read`, `grep`) или отдают то, что харнесс прочитал при старте
+/// (`skill` — тела скиллов), и ни диск не меняют, ни в сеть не ходят. Это
+/// allowlist: всё, чего здесь нет, стоит за гейтом, и новый тул становится
+/// свободным только явной записью сюда.
+pub const READ_ONLY_TOOLS: [&str; 3] = ["read", "grep", "skill"];
 
 /// Свободен ли тул с таким именем от гейта: стоит в [`READ_ONLY_TOOLS`].
 pub fn is_read_only(tool_name: &str) -> bool {
@@ -210,16 +214,20 @@ mod tests {
     const UNCLASSIFIED: [&str; 3] = ["some_future_search_tool", "list_dir", "Read"];
 
     /// Реестр со всеми тулами, какие умеет собрать ядро: обе стратегии
-    /// `edit`, `web_fetch` и `web_search`.
+    /// `edit`, `web_fetch`, `web_search` и `skill` (есть при найденных
+    /// скиллах).
     fn full_registries() -> Vec<crate::tools::ToolRegistry> {
+        use crate::skills::Skill;
         use crate::tools::{EditStrategy, ToolRegistry};
 
+        let skills = [Skill::new("deploy", "Deploy.", "/s/deploy", "body")];
         EditStrategy::ALL
             .into_iter()
             .map(|strategy| {
                 ToolRegistry::with_defaults(strategy)
                     .with_web_search(Some("http://localhost:8888"))
                     .unwrap()
+                    .with_skills(&skills)
             })
             .collect()
     }
@@ -229,11 +237,11 @@ mod tests {
         assert_eq!(PermissionPolicy::default(), PermissionPolicy::AskWrites);
     }
 
-    /// Allowlist — ровно `read` и `grep`: расширять его — осознанное решение,
-    /// а не побочный эффект.
+    /// Allowlist — ровно `read`, `grep` и `skill`: расширять его —
+    /// осознанное решение, а не побочный эффект.
     #[test]
-    fn read_only_allowlist_is_read_and_grep() {
-        assert_eq!(READ_ONLY_TOOLS, ["read", "grep"]);
+    fn read_only_allowlist_is_read_grep_and_skill() {
+        assert_eq!(READ_ONLY_TOOLS, ["read", "grep", "skill"]);
         for tool in READ_ONLY_TOOLS {
             assert!(is_read_only(tool), "{tool}");
             assert!(is_classified(tool), "{tool}");
@@ -373,9 +381,23 @@ mod tests {
         }
     }
 
+    /// `skill` свободен при любой политике: ни вопроса в `ask_writes`, ни
+    /// отказа в `read_only`.
+    #[test]
+    fn skill_is_allowed_under_every_policy() {
+        for policy in [
+            PermissionPolicy::Yolo,
+            PermissionPolicy::AskWrites,
+            PermissionPolicy::ReadOnly,
+        ] {
+            assert!(policy.check("skill").is_allowed(), "{}", policy.as_str());
+        }
+        assert!(!is_mutating("skill") && !is_network("skill"));
+    }
+
     /// Незнакомец в `read_only` отклоняется без вопроса, и отказ объясняет
     /// модели причину: тул не классифицирован, потому заперт; повтор не
-    /// поможет; свободны `read` и `grep`.
+    /// поможет; свободны тулы allowlist.
     #[test]
     fn read_only_denies_unclassified_tools_as_unclassified() {
         for tool in UNCLASSIFIED {
@@ -394,12 +416,13 @@ mod tests {
         }
     }
 
-    /// Из полного реестра (с `web_search`, при любой стратегии `edit`) в
-    /// read-only сессии остаются ровно `grep` и `read` — те же, что в
-    /// allowlist, — а `ask_writes` свободно пускает только их же: поиск
-    /// доступен ревьюверу наравне с чтением, остальное заперто.
+    /// Из полного реестра (с `web_search` и `skill`, при любой стратегии
+    /// `edit`) в read-only сессии остаются ровно `grep`, `read` и `skill` —
+    /// те же, что в allowlist, — а `ask_writes` свободно пускает только их
+    /// же: поиск и скиллы доступны ревьюверу наравне с чтением, остальное
+    /// заперто.
     #[test]
-    fn read_only_keeps_exactly_grep_and_read_from_the_default_registry() {
+    fn read_only_keeps_exactly_grep_read_and_skill_from_the_full_registry() {
         for registry in full_registries() {
             for policy in [PermissionPolicy::ReadOnly, PermissionPolicy::AskWrites] {
                 let allowed: Vec<&str> = registry
@@ -407,7 +430,7 @@ mod tests {
                     .into_iter()
                     .filter(|name| policy.check(name).is_allowed())
                     .collect();
-                assert_eq!(allowed, ["grep", "read"], "{}", policy.as_str());
+                assert_eq!(allowed, ["grep", "read", "skill"], "{}", policy.as_str());
             }
         }
     }
@@ -419,10 +442,11 @@ mod tests {
     fn every_default_registry_tool_is_classified() {
         for registry in full_registries() {
             let names = registry.names();
-            // Сетевые тулы в проверке есть: иначе тест молча сузился бы.
+            // Сетевые тулы и `skill` в проверке есть: иначе тест молча сузился бы.
             for network in NETWORK_TOOLS {
                 assert!(names.contains(&network), "{network} нет в {names:?}");
             }
+            assert!(names.contains(&"skill"), "skill нет в {names:?}");
             for name in names {
                 assert!(is_classified(name), "тул `{name}` не классифицирован");
             }

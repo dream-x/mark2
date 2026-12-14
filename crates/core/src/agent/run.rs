@@ -6,6 +6,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::compact::{self, CompactionError};
@@ -90,7 +91,7 @@ impl AgentLoop {
     pub(super) async fn run(mut self) {
         while let Some(op) = self.ops.next().await {
             match op {
-                Op::UserInput { text } => self.run_turn(text).await,
+                Op::UserInput { text } => self.run_turn(text, Uuid::new_v4().to_string()).await,
                 Op::Interrupt => tracing::debug!("Interrupt вне хода — нечего прерывать"),
                 Op::Approve { id, .. } => {
                     tracing::debug!(%id, "Approve без ожидающего тул-колла — игнорируем");
@@ -106,8 +107,8 @@ impl AgentLoop {
     }
 
     /// Один ход: ввод пользователя → цикл сэмплинга → `TurnFinished`.
-    pub(super) async fn run_turn(&mut self, text: String) {
-        let turn_id = Uuid::new_v4().to_string();
+    #[tracing::instrument(target = "mark2.telemetry", name = "mark2.turn", skip_all, fields(turn.id = %turn_id, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty))]
+    async fn run_turn(&mut self, text: String, turn_id: String) {
         let turn_cancel = self.cancel.child_token();
 
         self.emit(Event::TurnStarted {
@@ -119,6 +120,7 @@ impl AgentLoop {
         // свежая просьба пользователя тут же уехала бы в скрытые.
         if let Threshold::Interrupted = self.compact_on_threshold(&turn_cancel).await {
             let reason = StopReason::Cancelled;
+            tracing::Span::current().record("outcome", "Cancelled");
             self.drop_deferred_input();
             self.emit(Event::TurnFinished { reason });
             self.record(SessionItem::turn_finished(turn_id.as_str(), reason));
@@ -128,6 +130,10 @@ impl AgentLoop {
         self.push_message(Message::user(text));
 
         let reason = self.sample_loop(&turn_cancel).await;
+        tracing::Span::current().record("outcome", tracing::field::debug(reason));
+        if matches!(reason, StopReason::Error | StopReason::MaxTurns) {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
         if reason == StopReason::Cancelled {
             self.drop_deferred_input();
         }
@@ -313,6 +319,7 @@ impl AgentLoop {
             // внутри него (llama-server отдаёт его error-фреймом уже в SSE) —
             // лечится компакцией и ровно одним повтором.
             let (message, usage) = 'request: loop {
+                let span = tracing::info_span!(target: "mark2.telemetry", "mark2.model", gen_ai.usage.input_tokens = tracing::field::Empty, gen_ai.usage.output_tokens = tracing::field::Empty, otel.status_code = tracing::field::Empty);
                 let provider = Arc::clone(&self.provider);
                 let request = self.build_request();
                 let raced = race_ops(provider.stream(request), &mut self.ops, turn_cancel).await;
@@ -320,6 +327,8 @@ impl AgentLoop {
                     Raced::Interrupted => return StopReason::Cancelled,
                     Raced::Done(Ok(stream)) => stream,
                     Raced::Done(Err(ProviderError::ContextLengthExceeded)) if !compacted => {
+                        span.record("otel.status_code", "ERROR");
+                        drop(span);
                         compacted = true;
                         match self.compact_history(turn_cancel).await {
                             Compaction::Done => continue 'request,
@@ -327,7 +336,10 @@ impl AgentLoop {
                             Compaction::Failed(error) => return self.fail(error),
                         }
                     }
-                    Raced::Done(Err(error)) => return self.fail(error),
+                    Raced::Done(Err(error)) => {
+                        span.record("otel.status_code", "ERROR");
+                        return self.fail(error);
+                    }
                 };
 
                 let mut complete: Option<(Message, Usage)> = None;
@@ -339,6 +351,8 @@ impl AgentLoop {
                         Raced::Done(Some(Err(ProviderError::ContextLengthExceeded)))
                             if !compacted =>
                         {
+                            span.record("otel.status_code", "ERROR");
+                            drop(span);
                             compacted = true;
                             match self.compact_history(turn_cancel).await {
                                 // Повтор после уже отданных дельт может
@@ -349,7 +363,10 @@ impl AgentLoop {
                                 Compaction::Failed(error) => return self.fail(error),
                             }
                         }
-                        Raced::Done(Some(Err(error))) => return self.fail(error),
+                        Raced::Done(Some(Err(error))) => {
+                            span.record("otel.status_code", "ERROR");
+                            return self.fail(error);
+                        }
                         Raced::Done(Some(Ok(chunk))) => match chunk {
                             StreamChunk::TextDelta(text) => self.emit(Event::TextDelta { text }),
                             StreamChunk::ThinkingDelta(text) => {
@@ -366,11 +383,14 @@ impl AgentLoop {
                 }
 
                 let Some(complete) = complete else {
+                    span.record("otel.status_code", "ERROR");
                     self.emit(Event::Error {
                         message: "провайдер закрыл поток, не отдав готовое сообщение".to_string(),
                     });
                     return StopReason::Error;
                 };
+                span.record("gen_ai.usage.input_tokens", complete.1.input_tokens);
+                span.record("gen_ai.usage.output_tokens", complete.1.output_tokens);
                 break 'request complete;
             };
 
@@ -520,9 +540,24 @@ impl AgentLoop {
             });
             let ctx = ToolCtx::with_cancel(self.config.cwd.clone(), turn_cancel.child_token())
                 .with_output(sink);
+            let tool_span = tracing::info_span!(target: "mark2.telemetry", "mark2.tool", tool.name = %call.name, tool.call.id = %call.id, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
             let execution = self.registry.execute(&call.name, call.input.clone(), &ctx);
-            let (output, mut cancelled) =
-                race_ops_awaiting(execution, &mut self.ops, turn_cancel).await;
+            let (output, mut cancelled) = race_ops_awaiting(execution, &mut self.ops, turn_cancel)
+                .instrument(tool_span.clone())
+                .await;
+            tool_span.record(
+                "outcome",
+                if cancelled {
+                    "cancelled"
+                } else if output.is_error {
+                    "failed"
+                } else {
+                    "passed"
+                },
+            );
+            if output.is_error {
+                tool_span.record("otel.status_code", "ERROR");
+            }
 
             // Запись исполнена в любом случае; подсказка лишь дописывается к
             // её результату, и тот остаётся успешным — иначе модель решила бы,
@@ -542,8 +577,9 @@ impl AgentLoop {
             {
                 let check_cancel = turn_cancel.child_token();
                 let run = post_edit::run(post_edit, &self.config.cwd, &check_cancel);
-                let (report, interrupted) =
-                    race_ops_awaiting(run, &mut self.ops, turn_cancel).await;
+                let (report, interrupted) = race_ops_awaiting(run, &mut self.ops, turn_cancel)
+                    .instrument(tool_span.clone())
+                    .await;
                 cancelled = interrupted;
                 if let Some(report) = report {
                     // Модель только что увидела настоящую ошибку — ровно то,

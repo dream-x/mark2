@@ -878,6 +878,17 @@ fn config_defaults_and_builders() {
     assert_eq!(DEFAULT_LOOP_DETECTION, 3);
     assert_eq!(config.write_churn, DEFAULT_WRITE_CHURN);
     assert_eq!(DEFAULT_WRITE_CHURN, 3);
+    assert!(config.skills, "скиллы по умолчанию включены");
+    assert_eq!(config.user_skills_dir, None, "ядро само $HOME не читает");
+
+    let config = AgentConfig::new("m")
+        .with_skills(false)
+        .with_user_skills_dir("/home/u/.config/mark2/skills");
+    assert!(!config.skills);
+    assert_eq!(
+        config.user_skills_dir.as_deref(),
+        Some(Path::new("/home/u/.config/mark2/skills"))
+    );
 
     let config = AgentConfig::new("qwen3-coder")
         .with_cwd(Path::new("/work"))

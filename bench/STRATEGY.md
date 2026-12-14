@@ -16,7 +16,7 @@
 | `qwen27` | qwen3.8:27b | **white.local:11434** | основной кандидат |
 | `oss120` | gpt-oss:120b-cloud | localhost:11434 → Ollama Cloud | верхняя планка |
 
-Резерв: qwen-coder-next-64k:latest (79.7B, медленный — гонять точечно). Позже: frontier-API через OpenRouter как reference ceiling (тот же провайдер-код).
+Таблица — исходная матрица августа 2026; актуальный список — `bench/models.toml`. `gpt-oss:20b`, `gpt-oss:120b-cloud` и резервный `qwen-coder-next-64k` удалены с машины 2026-11-15. Позже: frontier-API через OpenRouter как reference ceiling (тот же провайдер-код).
 
 Вторая ось (фаза 2): `edit_strategy` search_replace ↔ whole_file, `cache_prompt` on/off, вариации промпта. Оси не перемножаем вслепую: базовая сетка = модели × дефолтные настройки; настройки сравниваем на 1–2 моделях.
 
@@ -401,6 +401,21 @@ bench/tasks/T04-fix-bug-test/
 ## Выход
 
 `bench/results/<дата>-<label>/`: `results.json` (сырьё), `report.md` (таблица модель×задача: ✓/✗, медиана времени, токены; сводка pass rate + tool error rate), `sessions/` (JSONL). В git коммитим `report.md` + `results.json`, sessions — в .gitignore.
+
+Сразу после каждого повтора ранер атомарно обновляет `checkpoint.json` с полной записью и
+вердиктом, включая FAIL и таймаут. После остановки повтори параметры исходного прогона
+и добавь `--resume <каталог-прогона>`. Например, для матрицы `--models qwen9 --tasks T01,T02 --repeats 3`:
+
+```sh
+cargo run -p mark2-bench -- --models qwen9 --tasks T01,T02 --repeats 3 \
+  --resume bench/results/20261130-120000-bench
+```
+
+Ранер сверяет сохранённую конфигурацию и порядок повторов, пропускает сохранённые
+вердикты и заново запускает прерванный повтор. Для сопоставимых измерений используй
+ту же сборку агента, содержимое задач и окружение модели. Результаты прогона целиком
+появляются в `results.json` и `report.md`. Старые прогоны без `checkpoint.json`
+можно разбирать по сохранившимся логам.
 
 ## Известные грабли
 

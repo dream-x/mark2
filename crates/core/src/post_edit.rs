@@ -97,12 +97,28 @@ pub struct Report {
 
 /// Запустить проверку в `cwd`. `None` — сказать нечего: exit 0 или ход
 /// отменён (тогда команда уже убита).
+#[tracing::instrument(target = "mark2.telemetry", name = "mark2.post_edit", skip_all, fields(outcome = tracing::field::Empty, exit_code = tracing::field::Empty, otel.status_code = tracing::field::Empty))]
 pub async fn run(check: &PostEditCheck, cwd: &Path, cancel: &CancellationToken) -> Option<Report> {
     if cancel.is_cancelled() {
+        tracing::Span::current().record("outcome", "cancelled");
         return None;
     }
     let cap = OutputCap::head_and_tail(HEAD_BYTES, TAIL_BYTES);
-    let run = bash::run_shell(&check.command, cwd, check.timeout, cancel, cap).await;
+    let run = bash::run_shell(&check.command, cwd, check.timeout, cancel, cap, None).await;
+    let span = tracing::Span::current();
+    let outcome = match run.as_ref().map(|r| &r.outcome) {
+        Ok(Outcome::Finished(Some(code))) => {
+            span.record("exit_code", *code);
+            if *code == 0 { "passed" } else { "failed" }
+        }
+        Ok(Outcome::Cancelled) => "cancelled",
+        Ok(Outcome::TimedOut) => "timeout",
+        _ => "failed",
+    };
+    span.record("outcome", outcome);
+    if matches!(outcome, "failed" | "timeout") {
+        span.record("otel.status_code", "ERROR");
+    }
     report(check, run)
 }
 

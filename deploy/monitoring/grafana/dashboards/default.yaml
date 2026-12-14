@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: mark2
+    type: file
+    options:
+      path: /var/lib/mark2

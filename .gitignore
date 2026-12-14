@@ -5,6 +5,9 @@ target/
 # Сессии прогонов бенча: тяжёлые JSONL, в git идут только report.md и results.json.
 bench/results/*/sessions/
 bench/results/*/logs/
+bench/results/*/checkpoint.json
+bench/results/*/.checkpoint-*
+bench/results/*/.lock
 
 # Окружение проектных verify (aiohttp + Playwright), собирается bench/uitest/bootstrap.sh.
 bench/uitest/.venv/

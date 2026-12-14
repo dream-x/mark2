@@ -23,6 +23,7 @@ mod acp;
 mod interactive;
 mod print;
 mod render;
+mod telemetry;
 mod tui;
 
 use std::collections::BTreeMap;
@@ -283,6 +284,7 @@ impl Args {
                 memory_file: None,
                 post_edit_command: None,
                 post_edit_timeout_seconds: None,
+                skills: None,
             },
             web: WebConfig::default(),
             models: BTreeMap::new(),
@@ -363,29 +365,28 @@ async fn main() -> ExitCode {
     let mode = args.mode(terminal).unwrap_or_else(|error| error.exit());
     // В TUI stderr — тот же экран: строка лога легла бы поверх кадра. Логи
     // там — только в перенаправленный stderr (`2>mark2.log`).
-    if mode != Mode::Tui || !std::io::stderr().is_terminal() {
-        init_tracing();
-    }
+    let stderr = mode != Mode::Tui || !std::io::stderr().is_terminal();
+    let telemetry = match tokio::task::spawn_blocking(move || telemetry::init(stderr)).await {
+        Ok(Ok(provider)) => provider,
+        result => {
+            eprintln!("telemetry initialization failed: {result:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opts = args.render_options();
-    match run(args, mode).await {
+    let code = match run(args, mode).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("{}", render::error_line(&format!("{error:#}"), opts));
             ExitCode::FAILURE
         }
+    };
+    if let Some(provider) = telemetry
+        && let Err(error) = provider.shutdown()
+    {
+        eprintln!("OTLP shutdown: {error}");
     }
-}
-
-/// Логи — в stderr и только по запросу: `RUST_LOG=mark2=debug`.
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .without_time()
-        .try_init();
+    code
 }
 
 /// Агент для рабочей директории `cwd`, ещё без сессии и истории: слои
@@ -432,6 +433,12 @@ pub(crate) fn build_agent(overrides: Config, cwd: &Path) -> Result<(Agent, Strin
             "память в системном промпте"
         );
     }
+    if !agent.skills().is_empty() {
+        tracing::debug!(
+            skills = ?agent.skills().iter().map(|skill| &skill.name).collect::<Vec<_>>(),
+            "скиллы в системном промпте"
+        );
+    }
     Ok((agent, model))
 }
 
@@ -460,7 +467,9 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
     // Служебные строки для ленты TUI: там stderr не виден.
     let mut notes = Vec::new();
     let mut history = Vec::new();
+    let mut meta = session_meta(&cwd, &model, agent.memory());
     if let Some(resumed) = resumed {
+        meta.id = resumed.id;
         for note in &resumed.notes {
             match mode {
                 Mode::Tui => notes.push((tui::NoticeKind::Warning, note.clone())),
@@ -492,7 +501,7 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
             }
         }
     } else if !args.no_session {
-        match open_session(session_meta(&cwd, &model, agent.memory())).await {
+        match open_session(meta.clone()).await {
             Ok(recorder) => {
                 tracing::debug!(path = %recorder.path().display(), "сессия пишется");
                 notes.push((
@@ -509,7 +518,7 @@ async fn run(args: Args, mode: Mode) -> Result<ExitCode> {
         }
     }
 
-    let (handle, mut events) = agent.spawn();
+    let (handle, mut events) = telemetry::session_span(&meta.id, &model).in_scope(|| agent.spawn());
 
     let code = match (mode, prompt) {
         (Mode::Tui, prompt) => {
@@ -619,6 +628,10 @@ fn agent_config(config: &Config, model: &str, cwd: &Path, settings: ModelSetting
     // Нет команды ни в одном слое (или старший её погасил пустой строкой) —
     // сенсора нет вовсе.
     agent_config.post_edit = config.agent.post_edit_check();
+    // Скиллы: проектный `.mark2/skills/` ядро ищет само, пользовательский
+    // корень — рядом с `config.toml` (тот же `$HOME`, что изолирует бенч).
+    agent_config.skills = config.agent.skills_enabled();
+    agent_config.user_skills_dir = mark2_core::skills::user_skills_dir();
     if let Some(limit) = settings.context_limit {
         agent_config = agent_config
             .with_compaction(mark2_core::CompactionConfig::new().with_context_limit(limit));
@@ -656,6 +669,7 @@ fn session_meta(cwd: &Path, model: &str, memory: Option<&Memory>) -> SessionMeta
 /// Разговор, продолженный из сессии.
 #[derive(Debug)]
 struct Resumed {
+    id: String,
     /// Файл сессии — в него же пишутся новые ходы.
     path: PathBuf,
     /// История для агента ([`resume_history`]).
@@ -699,19 +713,21 @@ async fn resume(path: &Path, cwd: &Path) -> Result<Resumed> {
             loaded.skipped
         ));
     }
-    let started_in = loaded.lines.iter().find_map(|line| match &line.item {
-        SessionItem::Meta { cwd, .. } => Some(cwd.clone()),
+    let header = loaded.lines.iter().find_map(|line| match &line.item {
+        SessionItem::Meta { id, cwd, .. } => Some((id.clone(), cwd)),
         _ => None,
     });
-    match started_in {
-        None => bail!("--resume: {} — не сессия mark2 (нет шапки)", path.display()),
-        Some(started_in) if Path::new(&started_in) != cwd => notes.push(format!(
+    let Some((id, started_in)) = header else {
+        bail!("--resume: {} — не сессия mark2 (нет шапки)", path.display());
+    };
+    if Path::new(started_in) != cwd {
+        notes.push(format!(
             "сессия начата в {started_in}, а рабочая директория сейчас {}: пути в истории могут не совпасть",
             cwd.display()
-        )),
-        Some(_) => {}
+        ));
     }
     Ok(Resumed {
+        id,
         path: path.to_path_buf(),
         history: resume_history(&loaded),
         notes,
@@ -1224,6 +1240,30 @@ mod tests {
         let memory = agent.memory().expect("память найдена");
         assert_eq!(memory.path, root_path.join("notes").join("mem.md"));
         assert!(agent.system_prompt().ends_with("- из корня"));
+    }
+
+    /// Скиллы: по умолчанию включены, `[agent] skills = false` доходит до
+    /// агента; пользовательский корень — `skills/` рядом с `config.toml`.
+    #[test]
+    fn skills_switch_from_the_config_reaches_the_agent() {
+        let cwd = Path::new("/work");
+        let build = |text: &str| {
+            let config = Config::parse(text, "/home/u/.config/mark2/config.toml").unwrap();
+            agent_config(&config, "m", cwd, config.resolve("m"))
+        };
+
+        let on = build("");
+        assert!(on.skills);
+        assert_eq!(on.user_skills_dir, mark2_core::skills::user_skills_dir());
+        assert!(
+            on.user_skills_dir
+                .as_deref()
+                .is_some_and(|dir| dir.ends_with(".config/mark2/skills")),
+            "{:?}",
+            on.user_skills_dir
+        );
+        assert!(!build("[agent]\nskills = false\n").skills);
+        assert!(build("[agent]\nskills = true\n").skills);
     }
 
     /// Post-edit сенсор: команда из конфига доходит до агента с таймаутом;

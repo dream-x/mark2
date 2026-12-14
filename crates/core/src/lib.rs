@@ -2,7 +2,8 @@
 //!
 //! Здесь живут нейтральные типы сообщений ([`message`]), SQ/EQ-протокол
 //! ([`event`]: `Op` внутрь / `Event` наружу), trait `Provider`, тулы, agent
-//! loop, запись сессий, компакция контекста и память агента ([`memory`]).
+//! loop, запись сессий, компакция контекста, память агента ([`memory`]) и
+//! скиллы — инструкции, подгружаемые по требованию ([`skills`]).
 //!
 //! Модули объявлены заранее — по одному на таск плана
 //! `docs/plans/20260824-rust-agent-harness.md`, чтобы параллельные волны
@@ -19,6 +20,7 @@ pub mod post_edit;
 pub mod prompt;
 pub mod provider;
 pub mod session;
+pub mod skills;
 pub mod tools;
 
 pub use agent::{Agent, AgentConfig, AgentHandle};
@@ -31,6 +33,7 @@ pub use memory::Memory;
 pub use message::{ContentBlock, Message, MessageMetadata, Role, Usage};
 pub use permission::{PermissionCheck, PermissionPolicy};
 pub use post_edit::PostEditCheck;
+pub use skills::Skill;
 
 /// Версия ядра.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

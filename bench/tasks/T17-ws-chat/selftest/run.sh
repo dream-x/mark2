@@ -89,6 +89,26 @@ check crash 1 \
     "T17 layer A (protocol): FAIL" \
     "T17 layer B (ui): FAIL"
 
+# Reproduce the Inkling result independently of browser checks. The broadcast
+# stays correct, while the entry saved for a newcomer's history loses type.
+prepare history-missing-type
+sed 's/history.append(entry)/history.append({key: value for key, value in entry.items() if key != "type"})/' \
+    "$here/golden/server.py" > "$work/history-missing-type/server.py"
+
+post_edit="$here/../post-edit.sh"
+PATH="$here/../../../uitest/.venv/bin:$PATH"
+export PATH
+(cd "$work/missing" && sh "$post_edit")
+(cd "$work/golden" && sh "$post_edit")
+if (cd "$work/history-missing-type" && sh "$post_edit") > "$work/history.out" 2>&1 ||
+    ! grep -qF 'history.messages entries must have type: "message"' "$work/history.out"; then
+    echo "FAIL  post-edit did not diagnose the missing history type" >&2
+    cat "$work/history.out" >&2
+    failures=$((failures + 1))
+else
+    echo "ok    post-edit diagnoses the missing history type"
+fi
+
 if [ "$failures" -ne 0 ]; then
     echo "T17 selftest: $failures case(s) did not get the expected verdict"
     exit 1

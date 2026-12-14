@@ -1,0 +1,45 @@
+uitest: готовлю окружение /Users/maks/projects/mark2/bench/uitest (нужно T17)…
+bench 20261120-170143-mark2-qwen27udq4-all: 1 моделей × 24 задач → bench/results/20261120-170143-mark2-qwen27udq4-all
+[qwen27-udq4] прогрев…
+[qwen27-udq4] T01 run 1/3 … pass 13.9s
+[qwen27-udq4] T01 run 2/3 … pass 14.7s
+[qwen27-udq4] T01 run 3/3 … pass 14.5s
+[qwen27-udq4] T02 run 1/3 … pass 8.0s
+[qwen27-udq4] T02 run 2/3 … pass 8.0s
+[qwen27-udq4] T02 run 3/3 … pass 7.9s
+[qwen27-udq4] T03 run 1/3 … pass 31.4s
+[qwen27-udq4] T03 run 2/3 … pass 40.3s
+[qwen27-udq4] T03 run 3/3 … pass 49.5s
+[qwen27-udq4] T04 run 1/3 … pass 47.7s
+[qwen27-udq4] T04 run 2/3 … pass 42.8s
+[qwen27-udq4] T04 run 3/3 … pass 39.8s
+[qwen27-udq4] T05 run 1/3 … pass 46.1s
+[qwen27-udq4] T05 run 2/3 … pass 46.0s
+[qwen27-udq4] T05 run 3/3 … pass 47.0s
+[qwen27-udq4] T06 run 1/3 … pass 59.0s
+[qwen27-udq4] T06 run 2/3 … pass 58.9s
+[qwen27-udq4] T06 run 3/3 … pass 59.3s
+[qwen27-udq4] T07 run 1/3 … pass 40.5s
+[qwen27-udq4] T07 run 2/3 … pass 40.4s
+[qwen27-udq4] T07 run 3/3 … pass 40.5s
+[qwen27-udq4] T08 run 1/3 … pass 24.8s
+[qwen27-udq4] T08 run 2/3 … pass 24.4s
+[qwen27-udq4] T08 run 3/3 … pass 24.1s
+[qwen27-udq4] T09 run 1/3 … pass 194.1s
+[qwen27-udq4] T09 run 2/3 … pass 164.4s
+[qwen27-udq4] T09 run 3/3 … pass 111.7s
+[qwen27-udq4] T10 run 1/3 … pass 44.7s
+[qwen27-udq4] T10 run 2/3 … pass 43.7s
+[qwen27-udq4] T10 run 3/3 … pass 43.9s
+[qwen27-udq4] T11 run 1/3 … pass 159.7s
+[qwen27-udq4] T11 run 2/3 … pass 236.1s
+[qwen27-udq4] T11 run 3/3 … pass 149.8s
+[qwen27-udq4] T12 run 1/3 … pass 57.4s
+[qwen27-udq4] T12 run 2/3 … pass 58.5s
+[qwen27-udq4] T12 run 3/3 … pass 58.9s
+[qwen27-udq4] T13 run 1/3 … pass 63.8s
+[qwen27-udq4] T13 run 2/3 … pass 64.0s
+[qwen27-udq4] T13 run 3/3 … pass 63.9s
+[qwen27-udq4] T14 run 1/3 … pass 42.5s
+[qwen27-udq4] T14 run 2/3 … pass 47.7s
+[qwen27-udq4] T14 run 3/3 … pass 47.4s

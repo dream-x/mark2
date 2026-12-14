@@ -1,0 +1,13 @@
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: mark2-prom
+    type: prometheus
+    url: http://prometheus:9090
+    access: proxy
+    isDefault: true
+  - name: Jaeger
+    uid: mark2-jaeger
+    type: jaeger
+    url: http://jaeger:16686
+    access: proxy

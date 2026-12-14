@@ -121,6 +121,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::compact::CompactionConfig;
 use crate::event::{Event, Op};
@@ -131,6 +132,7 @@ use crate::post_edit::PostEditCheck;
 use crate::prompt;
 use crate::provider::{Provider, ToolDef};
 use crate::session::SessionRecorder;
+use crate::skills::{self, Skill};
 use crate::tools::ToolRegistry;
 
 mod guards;
@@ -167,7 +169,7 @@ pub struct AgentConfig {
     /// Политика доступа к тулам.
     pub policy: PermissionPolicy,
     /// Рабочая директория: от неё резолвятся пути тулов и от неё вверх ищутся
-    /// `AGENTS.md` и `.mark2.memory.md`.
+    /// `AGENTS.md`, `.mark2.memory.md` и `.mark2/skills/`.
     pub cwd: PathBuf,
     /// Когда и как сжимать историю.
     pub compaction: CompactionConfig,
@@ -189,6 +191,16 @@ pub struct AgentConfig {
     /// Post-edit сенсор ([`crate::post_edit`]): проверка после каждого
     /// успешного `write`/`edit`. `None` (по умолчанию) — сенсора нет вовсе.
     pub post_edit: Option<PostEditCheck>,
+    /// Искать ли скиллы ([`crate::skills`]) при сборке агента (по
+    /// умолчанию да). `false` — ни поиска, ни секции промпта, ни тула
+    /// `skill` (`[agent] skills = false` — абляция бенча).
+    pub skills: bool,
+    /// Пользовательский корень скиллов (`~/.config/mark2/skills/`,
+    /// [`crate::skills::user_skills_dir`]) — второй после проектного
+    /// `.mark2/skills/`. По умолчанию `None`: ядро само `$HOME` не читает,
+    /// корень передаёт фронтенд (CLI), — так тесты ядра не видят скиллов
+    /// разработчика.
+    pub user_skills_dir: Option<PathBuf>,
     /// Правило самопроверки в системном промпте («перед "готово" проверь как
     /// пользователь», [`prompt::SELF_CHECK_RULE`]). По умолчанию включено;
     /// `false` убирает строку целиком — для задач без UI, где она стоит
@@ -210,6 +222,8 @@ impl Default for AgentConfig {
             write_churn: DEFAULT_WRITE_CHURN,
             memory_file: None,
             post_edit: None,
+            skills: true,
+            user_skills_dir: None,
             self_check: true,
         }
     }
@@ -300,6 +314,20 @@ impl AgentConfig {
         self.post_edit = Some(check);
         self
     }
+
+    /// Включить или выключить поиск скиллов.
+    #[must_use]
+    pub fn with_skills(mut self, enabled: bool) -> Self {
+        self.skills = enabled;
+        self
+    }
+
+    /// Задать пользовательский корень скиллов.
+    #[must_use]
+    pub fn with_user_skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_skills_dir = Some(dir.into());
+        self
+    }
 }
 
 /// Агент: провайдер + тулы + конфиг, ещё не запущенный.
@@ -314,6 +342,9 @@ pub struct Agent {
     system: String,
     /// Память, инъектированная в `system`; `None` — её там нет.
     memory: Option<Memory>,
+    /// Скиллы, найденные при сборке: их список — в `system`, тела — у тула
+    /// `skill` в реестре. Пусто — нет ни секции, ни тула.
+    skills: Vec<Skill>,
     tool_defs: Vec<ToolDef>,
     history: Vec<Message>,
 }
@@ -326,6 +357,14 @@ impl std::fmt::Debug for Agent {
             .field("tools", &self.registry.names())
             .field("recorded", &self.recorder.is_some())
             .field("memory", &self.memory.as_ref().map(|memory| &memory.path))
+            .field(
+                "skills",
+                &self
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("history_len", &self.history.len())
             .finish()
     }
@@ -333,15 +372,27 @@ impl std::fmt::Debug for Agent {
 
 impl Agent {
     /// Собрать агента. Системный промпт строится здесь один раз
-    /// ([`prompt::system_prompt_with_memory`]: `AGENTS.md` рядом с `cwd` и
-    /// память агента, [`crate::memory`]), список тулов фиксируется в порядке
-    /// регистрации — оба обязаны быть стабильными между запросами. Поэтому и
-    /// память читается один раз: её правки по ходу сессии попадут в промпт
-    /// следующей.
+    /// ([`prompt::system_prompt_with_context`]: `AGENTS.md` рядом с `cwd`,
+    /// список скиллов, [`crate::skills`], и память агента,
+    /// [`crate::memory`]), список тулов фиксируется в порядке регистрации —
+    /// оба обязаны быть стабильными между запросами. Поэтому и память, и
+    /// скиллы читаются один раз: их правки по ходу сессии попадут в промпт
+    /// следующей. Найден хоть один скилл — в конец реестра добавляется тул
+    /// `skill` ([`ToolRegistry::with_skills`]) над тем же списком.
     pub fn new(provider: Arc<dyn Provider>, registry: ToolRegistry, config: AgentConfig) -> Self {
         let memory = memory::load_memory(&config.cwd, config.memory_file.as_deref());
-        let system =
-            prompt::system_prompt_with_memory_and(&config.cwd, memory.as_ref(), config.self_check);
+        let skills = if config.skills {
+            skills::load_skills(&config.cwd, config.user_skills_dir.as_deref())
+        } else {
+            Vec::new()
+        };
+        let system = prompt::system_prompt_with_context(
+            &config.cwd,
+            &skills,
+            memory.as_ref(),
+            config.self_check,
+        );
+        let registry = registry.with_skills(&skills);
         let tool_defs = registry.defs();
         Self {
             provider,
@@ -350,6 +401,7 @@ impl Agent {
             recorder: None,
             system,
             memory,
+            skills,
             tool_defs,
             history: Vec::new(),
         }
@@ -365,6 +417,9 @@ impl Agent {
 
     /// Заменить системный промпт целиком (тесты, эвалы, `--system` в CLI).
     /// Память в нём уже не инъектирована — [`Agent::memory`] становится `None`.
+    /// Секции скиллов в новом промпте тоже нет, но тул `skill` остаётся в
+    /// реестре (список тулов уже зафиксирован): имён модель не видит, а
+    /// неизвестное имя тул отбивает списком всех.
     #[must_use]
     pub fn with_system_prompt(mut self, system: impl Into<String>) -> Self {
         self.system = system.into();
@@ -390,6 +445,12 @@ impl Agent {
     /// отладки); `None` — памяти нет или промпт заменён целиком.
     pub fn memory(&self) -> Option<&Memory> {
         self.memory.as_ref()
+    }
+
+    /// Скиллы, найденные при сборке (по имени); пусто — нет ни секции
+    /// промпта, ни тула `skill`.
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
     }
 
     /// Настройки агента.
@@ -439,7 +500,7 @@ impl Agent {
             cancel: cancel.clone(),
         };
 
-        let task = tokio::spawn(agent_loop.run());
+        let task = tokio::spawn(agent_loop.run().in_current_span());
         (
             AgentHandle {
                 ops: op_tx,

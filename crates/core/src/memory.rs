@@ -139,8 +139,9 @@ impl Memory {
 
 /// Самый длинный префикс из целых строк, не длиннее `cap` байт. Строка,
 /// которая кончается ровно на капе, — тоже целая. Если целых строк нет (первая
-/// строка длиннее капа), — обрезка по границе символа.
-fn truncate_at_line(body: &str, cap: usize) -> &str {
+/// строка длиннее капа), — обрезка по границе символа. Общая с телами
+/// скиллов ([`crate::skills`]).
+pub(crate) fn truncate_at_line(body: &str, cap: usize) -> &str {
     debug_assert!(body.len() > cap);
     let window = &body.as_bytes()[..=cap];
     let by_line = window

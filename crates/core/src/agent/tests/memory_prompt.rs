@@ -160,3 +160,163 @@ async fn truncated_memory_is_announced_by_a_warning_event() {
         .count();
     assert_eq!(warnings, 1);
 }
+
+// ──────────────────────────── скиллы ────────────────────────────
+
+/// Положить скилл `<cwd>/.mark2/skills/<name>/SKILL.md`.
+fn write_project_skill(cwd: &Path, name: &str, description: &str, body: &str) {
+    let dir = cwd.join(skills::PROJECT_SKILLS_DIR).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(skills::SKILL_FILE),
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}"),
+    )
+    .unwrap();
+}
+
+/// Скиллов нет (или они выключены) — промпт и список тулов ровно те же,
+/// что без механизма скиллов.
+#[test]
+fn without_skills_the_prompt_and_the_tool_list_are_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = |config: AgentConfig| {
+        Agent::new(
+            MockProvider::new(vec![text_script("ок")]),
+            ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+            config,
+        )
+    };
+    let plain = ToolRegistry::with_defaults(EditStrategy::SearchReplace).defs();
+
+    let agent = build(AgentConfig::new("mock-model").with_cwd(dir.path()));
+    assert!(agent.skills().is_empty());
+    assert_eq!(agent.system_prompt(), prompt::base_prompt(dir.path()));
+    assert_eq!(agent.tool_defs, plain);
+
+    // Скилл есть, но выключен — то же самое.
+    write_project_skill(dir.path(), "tagger", "Tag a release.", "body");
+    let user = tempfile::tempdir().unwrap();
+    write_project_skill(user.path(), "notes", "Notes.", "body");
+    let agent = build(
+        AgentConfig::new("mock-model")
+            .with_cwd(dir.path())
+            .with_user_skills_dir(user.path().join(skills::PROJECT_SKILLS_DIR))
+            .with_skills(false),
+    );
+    assert!(agent.skills().is_empty());
+    assert_eq!(agent.system_prompt(), prompt::base_prompt(dir.path()));
+    assert_eq!(agent.tool_defs, plain);
+}
+
+/// Скиллы из проектного и пользовательского корней — в промпте
+/// (секцией перед памятью) и тулом `skill` последним в списке.
+#[test]
+fn skills_are_loaded_at_build_time_into_the_prompt_and_the_tool_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    write_project_skill(dir.path(), "tagger", "Tag a release.", "rel-YYYY.WW-kiwi");
+    let user_root = user.path().join("skills");
+    let notes = user_root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(
+        notes.join(skills::SKILL_FILE),
+        "---\ndescription: Keep notes.\n---\nnotes body",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(memory::MEMORY_FILE), "- факт\n").unwrap();
+
+    let agent = Agent::new(
+        MockProvider::new(vec![text_script("ок")]),
+        ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+        AgentConfig::new("mock-model")
+            .with_cwd(dir.path())
+            .with_user_skills_dir(&user_root),
+    );
+    let names: Vec<&str> = agent
+        .skills()
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["notes", "tagger"]);
+
+    let system = agent.system_prompt();
+    let skills_at = system.find(prompt::SKILLS_SECTION).expect("секция скиллов");
+    let memory_at = system.find(prompt::MEMORY_SECTION).expect("секция памяти");
+    assert!(skills_at < memory_at, "{system}");
+    assert!(system.contains("\n- notes: Keep notes.\n- tagger: Tag a release."));
+    assert!(!system.contains("rel-YYYY.WW-kiwi"), "тела в промпте нет");
+
+    assert_eq!(agent.tool_defs.last().unwrap().name, "skill");
+    assert_eq!(agent.tool_defs.len(), 7);
+    assert!(format!("{agent:?}").contains("tagger"));
+}
+
+/// Сквозной ход: модель зовёт `skill` под `read_only` — без вопроса и
+/// без отказа получает тело; промпт второго запроса байт-в-байт тот же.
+#[tokio::test]
+async fn the_skill_tool_returns_the_body_through_the_loop_under_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    write_project_skill(
+        dir.path(),
+        "tagger",
+        "Tag a release.",
+        "Release tags look like rel-YYYY.WW-kiwi.\n",
+    );
+    let provider = MockProvider::new(vec![
+        tools_script("", &[("call_1", "skill", json!({"name": "tagger"}))]),
+        text_script("rel-2026.46-kiwi"),
+    ]);
+    let agent = Agent::new(
+        provider.clone(),
+        ToolRegistry::with_defaults(EditStrategy::SearchReplace),
+        AgentConfig::new("mock-model")
+            .with_cwd(dir.path())
+            .with_policy(PermissionPolicy::ReadOnly),
+    );
+    let system = agent.system_prompt().to_string();
+    let (handle, mut events) = agent.spawn();
+    handle.submit(Op::user_input("какой тег у релиза?"));
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(EVENT_TIMEOUT, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let finished = matches!(event, Event::TurnFinished { .. });
+        seen.push(event);
+        if finished {
+            break;
+        }
+    }
+    handle.shutdown().await;
+
+    assert!(
+        !tags(&seen).contains(&"approval_required".to_string()),
+        "{seen:?}"
+    );
+    assert_eq!(stop_reason(&seen), StopReason::Completed);
+    let results = tool_results(&seen);
+    assert_eq!(results.len(), 1);
+    let (_, content, is_error) = &results[0];
+    assert!(!is_error, "{content}");
+    let skill_dir = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(skills::PROJECT_SKILLS_DIR)
+        .join("tagger");
+    assert_eq!(
+        content,
+        &format!(
+            "Skill tagger (directory: {})\n\nRelease tags look like rel-YYYY.WW-kiwi.",
+            skill_dir.display()
+        )
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system, system);
+    assert_eq!(requests[1].system, system);
+    assert_eq!(requests[0].tools, requests[1].tools);
+    assert_eq!(requests[0].tools.last().unwrap().name, "skill");
+}

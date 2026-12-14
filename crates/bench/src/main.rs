@@ -11,7 +11,9 @@
 //! Коды возврата: `0` — прогон состоялся (провалы задач это данные, а не сбой
 //! бенча), `1` — не удалось даже начать или записать результаты.
 
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -26,6 +28,7 @@ use mark2_bench::runner::{
     parse_agent_override, prepare_envs, run_id, write_outputs,
 };
 use mark2_bench::task::{DEFAULT_TASKS_DIR, discover_tasks, select_tasks};
+use serde::{Deserialize, Serialize};
 
 /// Путь к бинарю mark2 по умолчанию.
 const DEFAULT_MARK2: &str = "target/release/mark2";
@@ -43,7 +46,7 @@ const DEFAULT_LABEL: &str = "bench";
     version,
     about = "Прогон бенчмарка mark2: модели × агентные задачи, программная верификация",
     after_help = "Протокол и матрица задач — bench/STRATEGY.md.\nРезультаты: \
-                  bench/results/<YYYYMMDD-HHMMSS>-<label>/{results.json,report.md,sessions/}."
+                  bench/results/<YYYYMMDD-HHMMSS>-<label>/{checkpoint.json,results.json,report.md,sessions/}."
 )]
 struct Args {
     /// Только эти модели (алиасы из models.toml через запятую).
@@ -77,6 +80,10 @@ struct Args {
     /// Директория, в которой создаётся папка прогона.
     #[arg(long, value_name = "DIR", default_value = DEFAULT_RESULTS_DIR)]
     out: PathBuf,
+
+    /// Продолжить прогон из DIR. Повтори параметры исходной матрицы.
+    #[arg(long, value_name = "DIR")]
+    resume: Option<PathBuf>,
 
     /// Не прогревать модель перед задачами (для отладки самого ранера).
     #[arg(long)]
@@ -153,12 +160,31 @@ async fn run(args: Args) -> Result<()> {
     // модели: сломанный bootstrap обязан остановить бенч сразу, а не съесть
     // таймаут задачи у каждой модели.
     let mut progress = std::io::stderr();
-    prepare_envs(&tasks, &mut progress).await?;
+    if args.resume.is_none() {
+        prepare_envs(&tasks, &mut progress).await?;
+    }
 
-    let run_id = run_id(&args.label, &Zoned::now());
-    let run_dir = args.out.join(&run_id);
-    std::fs::create_dir_all(&run_dir)
-        .with_context(|| format!("не удалось создать {}", run_dir.display()))?;
+    let (run_dir, run_id) = if let Some(dir) = &args.resume {
+        let dir = fs::canonicalize(dir)
+            .with_context(|| format!("не удалось открыть {}", dir.display()))?;
+        let id = dir.file_name().context("у каталога прогона нет имени")?;
+        (dir.clone(), id.to_string_lossy().into_owned())
+    } else {
+        let run_id = run_id(&args.label, &Zoned::now());
+        fs::create_dir_all(&args.out)?;
+        let dir = args.out.join(&run_id);
+        fs::create_dir(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
+        (dir, run_id)
+    };
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(run_dir.join(".lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("не удалось заблокировать {}", run_dir.display()))?;
+    let checkpoint_path = run_dir.join("checkpoint.json");
 
     let mut runner = Runner::new(&args.mark2, &run_dir);
     runner.repeats_override = args.repeats;
@@ -210,21 +236,60 @@ async fn run(args: Args) -> Result<()> {
         run_dir.display()
     );
 
-    let started_at = Timestamp::now().to_string();
-    let runs = runner.run_all(&models, &tasks, &mut progress).await;
-    let finished_at = Timestamp::now().to_string();
-
-    let results = Results {
-        schema_version: SCHEMA_VERSION,
-        label: args.label.clone(),
-        run_id,
-        started_at,
-        finished_at,
-        config,
-        runs,
+    let mut checkpoint = if args.resume.is_some() {
+        let checkpoint: Checkpoint = serde_json::from_reader(BufReader::new(
+            File::open(&checkpoint_path)
+                .with_context(|| format!("не удалось открыть {}", checkpoint_path.display()))?,
+        ))
+        .with_context(|| format!("не удалось прочитать {}", checkpoint_path.display()))?;
+        let results = &checkpoint.results;
+        if results.schema_version != SCHEMA_VERSION
+            || checkpoint.warmup != runner.warmup
+            || results.config != config
+        {
+            bail!(
+                "параметры прогона не совпадают с {}",
+                checkpoint_path.display()
+            );
+        }
+        checkpoint
+    } else {
+        let checkpoint = Checkpoint {
+            warmup: runner.warmup,
+            results: Results {
+                schema_version: SCHEMA_VERSION,
+                label: args.label,
+                run_id,
+                started_at: Timestamp::now().to_string(),
+                finished_at: String::new(),
+                config,
+                runs: Vec::new(),
+            },
+        };
+        save_checkpoint(&checkpoint_path, checkpoint.warmup, &checkpoint.results)?;
+        checkpoint
     };
 
-    let (json_path, report_path) = write_outputs(&run_dir, &results)?;
+    if args.resume.is_some() {
+        prepare_envs(&tasks, &mut progress).await?;
+    }
+
+    runner
+        .run_all(
+            &models,
+            &tasks,
+            &mut progress,
+            &mut checkpoint.results,
+            |results| save_checkpoint(&checkpoint_path, runner.warmup, results),
+        )
+        .await?;
+    let results = &mut checkpoint.results;
+    if results.finished_at.is_empty() {
+        results.finished_at = Timestamp::now().to_string();
+        save_checkpoint(&checkpoint_path, runner.warmup, results)?;
+    }
+
+    let (json_path, report_path) = write_outputs(&run_dir, results)?;
     let passed = results.runs.iter().filter(|run| run.pass).count();
     let _ = writeln!(
         &mut progress,
@@ -234,6 +299,32 @@ async fn run(args: Args) -> Result<()> {
     println!("{}", json_path.display());
     println!("{}", report_path.display());
 
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    warmup: bool,
+    results: Results,
+}
+
+fn save_checkpoint(path: &Path, warmup: bool, results: &Results) -> Result<()> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        warmup: bool,
+        results: &'a Results,
+    }
+
+    let mut file = tempfile::Builder::new()
+        .prefix(".checkpoint-")
+        .tempfile_in(path.parent().context("каталог прогона")?)?;
+    let mut writer = BufWriter::new(file.as_file_mut());
+    serde_json::to_writer(&mut writer, &Snapshot { warmup, results })?;
+    writer.flush()?;
+    drop(writer);
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .with_context(|| format!("не удалось сохранить {}", path.display()))?;
     Ok(())
 }
 

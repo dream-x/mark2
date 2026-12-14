@@ -482,7 +482,8 @@ impl Server {
     }
 
     fn start(&mut self, id: String, agent: Agent, cwd: PathBuf) {
-        let (handle, events) = agent.spawn();
+        let (handle, events) =
+            crate::telemetry::session_span(&id, &agent.config().model).in_scope(|| agent.spawn());
         self.sessions.insert(
             id,
             Session {

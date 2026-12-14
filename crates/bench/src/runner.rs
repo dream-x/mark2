@@ -129,41 +129,57 @@ impl Runner {
         }
     }
 
-    /// Прогнать матрицу: модели снаружи, задачи внутри, повторы подряд.
+    /// Прогнать матрицу по порядку, продолжив с первого несохранённого повтора.
     pub async fn run_all(
         &self,
         models: &[ModelSpec],
         tasks: &[Task],
         progress: &mut dyn Write,
-    ) -> Vec<RunRecord> {
-        let mut records = Vec::new();
+        results: &mut Results,
+        mut save: impl FnMut(&Results) -> Result<()>,
+    ) -> Result<()> {
+        let mut matrix = models.iter().flat_map(|model| {
+            tasks.iter().flat_map(move |task| {
+                (1..=task.repeats_with_override(self.repeats_override))
+                    .map(move |repeat| (model, task, repeat))
+            })
+        });
 
-        for model in models {
-            if self.warmup {
+        for record in &results.runs {
+            let Some((model, task, repeat)) = matrix.next() else {
+                bail!("в контрольной точке больше повторов, чем в матрице");
+            };
+            if record.model != model.alias
+                || record.model_id != model.model
+                || record.task != task.id
+                || record.repeat != repeat
+            {
+                bail!("повторы в контрольной точке не совпадают с порядком матрицы");
+            }
+        }
+
+        let mut warmed_model = None;
+        for (model, task, repeat) in matrix {
+            if self.warmup && warmed_model != Some(&model.alias) {
                 let _ = writeln!(progress, "[{}] прогрев…", model.alias);
                 if let Err(error) = self.warm_up(model).await {
                     let _ = writeln!(progress, "[{}] прогрев не удался: {error:#}", model.alias);
                 }
+                warmed_model = Some(&model.alias);
             }
-
-            for task in tasks {
-                let repeats = task.repeats_with_override(self.repeats_override);
-                for repeat in 1..=repeats {
-                    let record = self.run_once(model, task, repeat).await;
-                    let _ = writeln!(
-                        progress,
-                        "[{}] {} run {repeat}/{repeats} … {}",
-                        model.alias,
-                        task.id,
-                        outcome_label(&record)
-                    );
-                    let _ = progress.flush();
-                    records.push(record);
-                }
-            }
+            let record = self.run_once(model, task, repeat).await;
+            let outcome = outcome_label(&record);
+            results.runs.push(record);
+            save(results)?;
+            let repeats = task.repeats_with_override(self.repeats_override);
+            let _ = writeln!(
+                progress,
+                "[{}] {} run {repeat}/{repeats} … {outcome}",
+                model.alias, task.id,
+            );
+            let _ = progress.flush();
         }
-
-        records
+        Ok(())
     }
 
     /// Прогрев: один вызов mark2 в пустой tmp-cwd, результат не сохраняется.
@@ -177,6 +193,7 @@ impl Runner {
             model,
             WARMUP_PROMPT,
             TaskPolicy::default(),
+            None,
             None,
             sandbox.cwd(),
             sandbox.home(),
@@ -256,8 +273,14 @@ impl Runner {
         let logs_dir = self.run_dir.join("logs").join(&model.alias).join(&task.id);
         std::fs::create_dir_all(&logs_dir)
             .with_context(|| format!("не удалось создать {}", logs_dir.display()))?;
-        let stdout_path = logs_dir.join(format!("{repeat}.stdout.txt"));
-        let stderr_path = logs_dir.join(format!("{repeat}.stderr.txt"));
+        // После SIGKILL прежний дочерний процесс ещё может держать лог открытым.
+        let stem = if logs_dir.join(format!("{repeat}.stdout.txt")).try_exists()? {
+            format!("{repeat}-{}", Timestamp::now().as_nanosecond())
+        } else {
+            repeat.to_string()
+        };
+        let stdout_path = logs_dir.join(format!("{stem}.stdout.txt"));
+        let stderr_path = logs_dir.join(format!("{stem}.stderr.txt"));
 
         let path_env = match task.uitest_dir() {
             Some(dir) => Some(uitest_path(
@@ -274,6 +297,7 @@ impl Runner {
                 &task.prompt,
                 task.policy,
                 path_env.as_deref(),
+                Some(&task.dir),
                 sandbox.cwd(),
                 sandbox.home(),
                 &stdout_path,
@@ -301,7 +325,7 @@ impl Runner {
                 .join(&task.id);
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("не удалось создать {}", dir.display()))?;
-            let destination = dir.join(format!("{repeat}.jsonl"));
+            let destination = dir.join(format!("{stem}.jsonl"));
             std::fs::copy(&source, &destination).with_context(|| {
                 format!(
                     "не удалось сохранить сессию {} → {}",
@@ -340,6 +364,7 @@ impl Runner {
         prompt: &str,
         policy: TaskPolicy,
         path_env: Option<&OsStr>,
+        task_dir: Option<&Path>,
         cwd: &Path,
         home: &Path,
         stdout_path: &Path,
@@ -364,6 +389,12 @@ impl Runner {
             .kill_on_drop(true);
         if let Some(path) = path_env {
             command.env("PATH", path);
+        }
+        // A task-side sensor runs from the sandbox but its verifier lives in the task tree.
+        if let Some(dir) = task_dir {
+            command.env("MARK2_BENCH_TASK_DIR", crate::resolve_path(dir));
+        } else {
+            command.env_remove("MARK2_BENCH_TASK_DIR");
         }
 
         let started = Instant::now();
@@ -1531,6 +1562,11 @@ mod tests {
         assert_eq!(
             parse_agent_override("loop_detection = 0").unwrap(),
             "loop_detection = 0"
+        );
+        // Абляция скиллов: без них — ни секции промпта, ни тула `skill`.
+        assert_eq!(
+            parse_agent_override("skills = false").unwrap(),
+            "skills = false"
         );
 
         for (raw, expected) in [

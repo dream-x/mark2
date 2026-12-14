@@ -18,6 +18,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 mark2
 COPY --from=build /out/mark2 /usr/local/bin/mark2
+COPY --chmod=755 deploy/mark2-entrypoint.sh /usr/local/bin/mark2-entrypoint
 USER mark2
 WORKDIR /work
 ENTRYPOINT ["mark2"]
