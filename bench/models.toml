@@ -146,3 +146,12 @@ alias = "qwen4u"
 model = "qwen4-heretic-v2"
 base_url = "http://white.local:18083/v1"
 timeout_multiplier = 1.5
+
+# --- 2026-12-16: оригинальная Qwen4-35B-A3B (unsloth, UD-Q4_K_XL) на white, 128K, MTP. ---
+# По требованию: юнит llama-qwen4-unsloth гасит Heretic (qwen4u) на время прогона.
+# Раннбук: infra scripts/white-qwen4-unsloth/, журнал: infra docs/plans/20261216-white-qwen4-unsloth.md.
+[[models]]
+alias = "qwen4us"
+model = "qwen4-35b-a3b-unsloth-udq4"
+base_url = "http://white.local:18084/v1"
+timeout_multiplier = 1.5
