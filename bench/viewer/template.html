@@ -33,6 +33,8 @@
   .tag{padding:3px 8px;border-radius:999px;border:1px solid var(--line);background:#fff;
     cursor:pointer;font-size:11px;color:var(--muted)}
   .tag.on{background:var(--ink);border-color:var(--ink);color:#fff}
+  #harnessBar .lbl{font-size:11px;color:var(--muted);align-self:center;margin-right:2px}
+  #harnessBar .tag .n{opacity:.7;margin-left:4px;font-variant-numeric:tabular-nums}
   .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:16px}
   .kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
   .kpi .v{font-size:22px;font-weight:700;letter-spacing:-.02em}
@@ -122,9 +124,6 @@
       <label>Прогон
         <select id="runSel" disabled></select>
       </label>
-      <label>Харнесс
-        <select id="harnessSel"></select>
-      </label>
       <label>Ячейки матрицы
         <select id="metric">
           <option value="pass">вердикт</option>
@@ -139,9 +138,10 @@
       <button id="selInvert">инвертировать</button>
       <button id="share" class="primary">поделиться</button>
     </div>
+    <div class="tagbar" id="harnessBar"></div>
     <div class="chips" id="chips"></div>
     <div class="tagbar" id="tagbar"></div>
-    <p class="hint" style="margin-top:8px">Строка — пара «харнесс × модель»: одна и та же модель в mark2 и в чужом харнессе (Qwen Code, omp, dsh) — разные строки, у чужих к алиасу добавлено <code>@харнесс</code>. Клик по чипу — выделить/снять строку. Клик по ячейке матрицы — детали проверки (verify, stop_reason, ошибки тулов).
+    <p class="hint" style="margin-top:8px">Строка — пара «харнесс × модель»: одна и та же модель в mark2 и в чужом харнессе (Qwen Code, omp, dsh) — разные строки, у чужих к алиасу добавлено <code>@харнесс</code>. Клик по харнессу вверху — включить/выключить его (можно несколько), «все харнессы» — вернуть все. Клик по чипу — выделить/снять строку. Клик по ячейке матрицы — детали проверки (verify, stop_reason, ошибки тулов).
     Режимы: «все прогоны» — агрегат по всей истории модели (надёжный pass rate); «последний прогон» — срез последнего запуска (может быть smoke на 1–4 задачи); «конкретный прогон» — одна матрица целиком.
     «поделиться» копирует ссылку с текущими фильтрами в адресной строке — при открытии ссылки выборка восстановится.</p>
   </section>
@@ -206,9 +206,10 @@ const modelIdByAlias = {};
 for (const r of RECS) if (r.model_id && !modelIdByAlias[r.alias]) modelIdByAlias[r.alias] = r.model_id;
 const harnessByAlias = {};
 for (const r of RECS) if (!harnessByAlias[r.alias]) harnessByAlias[r.alias] = r.harness||'mark2';
+const harnessIds = HARNESSES.map(h=>h.id);
 
 const state = {
-  mode:'all', runId:null, selected:new Set(aliases), tag:null, harness:null,
+  mode:'all', runId:null, selected:new Set(aliases), tag:null, harnesses:new Set(harnessIds),
   metric:'pass', search:'', sort:{key:'passRate',dir:-1}, detail:null
 };
 
@@ -238,7 +239,7 @@ function activeRecords(){
   else { const best=latestRunPerAlias();
     recs = RECS.filter(r=>best[r.alias] && r.run===best[r.alias].id); }
   if(state.tag) recs = recs.filter(r=>(taskById[r.task]?.tags||[]).includes(state.tag));
-  if(state.harness) recs = recs.filter(r=>(r.harness||'mark2')===state.harness);
+  recs = recs.filter(r=>state.harnesses.has(r.harness||'mark2'));
   if(state.search){ const q=state.search.toLowerCase();
     recs = recs.filter(r=>r.alias.toLowerCase().includes(q)||(r.model_id||'').toLowerCase().includes(q)); }
   return recs.filter(r=>state.selected.has(r.alias));
@@ -287,7 +288,7 @@ function renderChips(){
   const q=state.search.toLowerCase();
   for(const a of aliases){
     if(q && !a.toLowerCase().includes(q) && !(modelIdByAlias[a]||'').toLowerCase().includes(q)) continue;
-    if(state.harness && harnessByAlias[a]!==state.harness) continue;
+    if(!state.harnesses.has(harnessByAlias[a])) continue;
     const hw=hwByAlias[a]||{device:'other',label:'?'};
     const c=document.createElement('span');
     c.className='chip'+(state.selected.has(a)?' on':'');
@@ -298,6 +299,30 @@ function renderChips(){
   }
 }
 function dotColor(d){return {rtx5090:'#166534',mac:'#1d4ed8',cloud:'#6b21a8',strata:'#b45309',other:'#6b7280'}[d]||'#6b7280';}
+function renderHarnessBar(){
+  const el=document.getElementById('harnessBar'); el.innerHTML='<span class="lbl">харнессы:</span>';
+  const allOn=state.harnesses.size===harnessIds.length;
+  const all=document.createElement('span');
+  all.className='tag'+(allOn?' on':''); all.textContent='все харнессы';
+  all.onclick=()=>{state.harnesses=new Set(harnessIds);renderAll();}; el.appendChild(all);
+  const rows={};
+  for(const a of aliases) rows[harnessByAlias[a]]=(rows[harnessByAlias[a]]||0)+1;
+  for(const h of HARNESSES){
+    const s=document.createElement('span');
+    s.className='tag'+(!allOn&&state.harnesses.has(h.id)?' on':'');
+    s.innerHTML=`${esc(h.label)}<span class="n">${rows[h.id]||0}</span>`;
+    s.title=`${h.label}: строк ${rows[h.id]||0}`;
+    s.onclick=()=>{
+      // из «все» первый клик выбирает только этот харнесс, дальше — переключение
+      if(allOn) state.harnesses=new Set([h.id]);
+      else if(state.harnesses.has(h.id)) state.harnesses.delete(h.id);
+      else state.harnesses.add(h.id);
+      if(!state.harnesses.size) state.harnesses=new Set(harnessIds);
+      renderAll();
+    };
+    el.appendChild(s);
+  }
+}
 function renderTags(){
   const el=document.getElementById('tagbar'); el.innerHTML='';
   const tags=[...new Set(TASKS.flatMap(t=>t.tags))].sort();
@@ -474,7 +499,8 @@ function stateToHash(){
   if(state.selected.size!==aliases.length||aliases.some(a=>!state.selected.has(a)))
     parts.push('sel='+[...state.selected].map(encodeURIComponent).join(','));
   if(state.tag) parts.push('tag='+encodeURIComponent(state.tag));
-  if(state.harness) parts.push('h='+encodeURIComponent(state.harness));
+  if(state.harnesses.size!==harnessIds.length)
+    parts.push('h='+[...state.harnesses].map(encodeURIComponent).join(','));
   if(state.metric!=='pass') parts.push('metric='+state.metric);
   if(state.search) parts.push('q='+encodeURIComponent(state.search));
   if(state.sort.key!=='passRate'||state.sort.dir!==-1) parts.push('sort='+state.sort.key+'.'+state.sort.dir);
@@ -497,8 +523,8 @@ function applyHash(){
   else state.selected=new Set(aliases);
   const tag=p.get('tag');
   state.tag=tag&&TASKS.some(t=>t.tags.includes(tag))?tag:null;
-  const h=p.get('h');
-  state.harness=h&&HARNESSES.some(x=>x.id===h)?h:null;
+  const hs=(p.get('h')||'').split(',').filter(h=>harnessIds.includes(h));
+  state.harnesses=new Set(hs.length?hs:harnessIds);
   state.metric=p.get('metric')==='time'?'time':'pass';
   state.search=p.get('q')||'';
   const sort=(p.get('sort')||'').split('.');
@@ -512,12 +538,11 @@ function restoreFromUrl(){
   document.getElementById('runSel').disabled=state.mode!=='run';
   document.getElementById('metric').value=state.metric;
   document.getElementById('search').value=state.search;
-  document.getElementById('harnessSel').value=state.harness||'';
   renderRunSel();
 }
 window.addEventListener('hashchange',()=>{restoreFromUrl();renderAll();});
 function renderAll(){
-  renderSubtitle();renderChips();renderTags();renderKpis();renderCmp();renderBars();renderMatrix();renderHardware();
+  renderSubtitle();renderHarnessBar();renderChips();renderTags();renderKpis();renderCmp();renderBars();renderMatrix();renderHardware();
   syncUrl();
 }
 document.getElementById('mode').onchange=e=>{
@@ -534,9 +559,6 @@ document.getElementById('runSel').onchange=e=>{
   renderAll();
 };
 document.getElementById('metric').onchange=e=>{state.metric=e.target.value;renderMatrix();syncUrl();};
-document.getElementById('harnessSel').innerHTML='<option value="">все</option>'+
-  HARNESSES.map(h=>`<option value="${esc(h.id)}">${esc(h.label)}</option>`).join('');
-document.getElementById('harnessSel').onchange=e=>{state.harness=e.target.value||null;renderAll();};
 document.getElementById('search').oninput=e=>{state.search=e.target.value;renderChips();renderAll();};
 document.getElementById('selAll').onclick=()=>{state.selected=new Set(aliases);renderAll();};
 document.getElementById('selNone').onclick=()=>{state.selected=new Set();renderAll();};
