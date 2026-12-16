@@ -14,17 +14,18 @@ const aliases = ['a', 'b', 'c'];
 const RUNS = [{ id: 'r1', models: [{ alias: 'a' }] }, { id: 'r2', models: [{ alias: 'a' }, { alias: 'b' }] }];
 const runById = Object.fromEntries(RUNS.map(r => [r.id, r]));
 const TASKS = [{ id: 'T01', tags: ['read'] }, { id: 'T17', tags: ['project', 'frontend'] }];
+const HARNESSES = [{ id: 'mark2', label: 'mark2' }, { id: 'qwc', label: 'Qwen Code' }];
 const CMP_COLS = [['alias', 'модель', 0], ['passRate', 'pass %', 1], ['medWall', 'медиана', 1]];
-const state = { mode: 'all', runId: null, selected: new Set(aliases), tag: null, metric: 'pass', search: '', sort: { key: 'passRate', dir: -1 } };
+const state = { mode: 'all', runId: null, selected: new Set(aliases), tag: null, harness: null, metric: 'pass', search: '', sort: { key: 'passRate', dir: -1 } };
 const location = { hash: '', pathname: '/mark2/', search: '' };
 let replaceCalls = 0;
 const history = { replaceState: (n, t, url) => { replaceCalls++; const i = url.indexOf('#'); location.hash = i >= 0 ? url.slice(i) : ''; } };
 
-const factory = new Function('state', 'aliases', 'runById', 'RUNS', 'TASKS', 'CMP_COLS', 'location', 'history',
+const factory = new Function('state', 'aliases', 'runById', 'RUNS', 'TASKS', 'CMP_COLS', 'location', 'history', 'HARNESSES',
   m[1] + '\nreturn {stateToHash, applyHash, syncUrl};');
-const api = factory(state, aliases, runById, RUNS, TASKS, CMP_COLS, location, history);
+const api = factory(state, aliases, runById, RUNS, TASKS, CMP_COLS, location, history, HARNESSES);
 
-const reset = () => Object.assign(state, { mode: 'all', runId: null, selected: new Set(aliases), tag: null, metric: 'pass', search: '', sort: { key: 'passRate', dir: -1 } });
+const reset = () => Object.assign(state, { mode: 'all', runId: null, selected: new Set(aliases), tag: null, harness: null, metric: 'pass', search: '', sort: { key: 'passRate', dir: -1 } });
 const sel = () => [...state.selected].sort();
 
 // дефолт не порождает hash
@@ -32,9 +33,9 @@ reset();
 assert.equal(api.stateToHash(), '');
 
 // полный набор фильтров сериализуется и восстанавливается
-Object.assign(state, { mode: 'run', runId: 'r2', selected: new Set(['b']), tag: 'project', metric: 'time', search: 'qwen', sort: { key: 'medWall', dir: 1 } });
+Object.assign(state, { mode: 'run', runId: 'r2', selected: new Set(['b']), tag: 'project', harness: 'qwc', metric: 'time', search: 'qwen', sort: { key: 'medWall', dir: 1 } });
 const h = api.stateToHash();
-for (const part of ['mode=run', 'run=r2', 'sel=b', 'tag=project', 'metric=time', 'q=qwen', 'sort=medWall.1'])
+for (const part of ['mode=run', 'run=r2', 'sel=b', 'tag=project', 'h=qwc', 'metric=time', 'q=qwen', 'sort=medWall.1'])
   assert.ok(h.split('&').includes(part), `нет ${part} в ${h}`);
 location.hash = '#' + h;
 reset(); state.selected = new Set();
@@ -43,6 +44,7 @@ assert.equal(state.mode, 'run');
 assert.equal(state.runId, 'r2');
 assert.deepEqual(sel(), ['b']);
 assert.equal(state.tag, 'project');
+assert.equal(state.harness, 'qwc');
 assert.equal(state.metric, 'time');
 assert.equal(state.search, 'qwen');
 assert.deepEqual(state.sort, { key: 'medWall', dir: 1 });
@@ -70,12 +72,13 @@ api.applyHash();
 assert.deepEqual(sel(), ['a']);
 
 // неизвестные значения откатываются к дефолтам
-location.hash = '#mode=bogus&run=nope&sel=a,zzz&tag=nope&metric=bogus&sort=bogus.9';
+location.hash = '#mode=bogus&run=nope&sel=a,zzz&tag=nope&h=nope&metric=bogus&sort=bogus.9';
 api.applyHash();
 assert.equal(state.mode, 'all');
 assert.equal(state.runId, null);
 assert.deepEqual(sel(), ['a']);
 assert.equal(state.tag, null);
+assert.equal(state.harness, null);
 assert.equal(state.metric, 'pass');
 assert.deepEqual(state.sort, { key: 'passRate', dir: -1 });
 

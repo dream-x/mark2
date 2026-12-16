@@ -12,7 +12,7 @@ import argparse
 import json
 import re
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # bench/
@@ -45,7 +45,7 @@ def hardware(base_url: str, model_id: str) -> dict:
         return {"device": "cloud", "label": "Ollama Cloud", "detail": f"{mid} через локальный Ollama"}
     if "white.local" in url or "192.168.100.235" in url:
         port = url.split(":")[-1].split("/")[0]
-        eng = "llama-server" if port in ("18083", "18082", "8080") else "Ollama"
+        eng = "llama-server" if port in ("18084", "18083", "18082", "8080") else "Ollama"
         return {"device": "rtx5090", "label": f"RTX 5090 ({eng})", "detail": "Arch, 32 GB VRAM, 188 GiB RAM"}
     if ":8092" in url:
         return {"device": "cloud", "label": "Qwen subscription (proxy)", "detail": "qwen3.8-max / qwen4-max, локальный прокси-шим"}
@@ -56,6 +56,27 @@ def hardware(base_url: str, model_id: str) -> dict:
     if ":11434" in url:
         return {"device": "mac", "label": "Mac · Ollama", "detail": "MacBook Pro M4 Max, 128 GB unified memory"}
     return {"device": "other", "label": url or "не указано", "detail": mid}
+
+
+HARNESSES = {
+    "mark2": "mark2",
+    "qwc": "Qwen Code",
+    "omp": "omp",
+    "dsh": "dsh",
+}
+
+
+def harness(bin_path: str) -> str:
+    """Харнесс прогона по бинарю ранера (`--mark2`): чужие идут через шимы mark2-<id>-shim.sh."""
+    m = re.search(r"mark2-([a-z0-9]+)-shim\.sh$", bin_path or "")
+    if m:
+        return m.group(1)
+    return "mark2"
+
+
+def row_key(alias: str, harness_id: str) -> str:
+    """Строка таблиц — пара харнесс × модель; у mark2 ключ — голый алиас (старые ссылки живут)."""
+    return alias if harness_id == "mark2" else f"{alias}@{harness_id}"
 
 
 def load_tasks() -> list[dict]:
@@ -92,30 +113,78 @@ def load_tasks() -> list[dict]:
     return tasks
 
 
+PROGRESS_LINE = re.compile(r"^\[(?P<alias>[^\]]+)\] (?P<task>T\d+) run (?P<rep>\d+)/\d+ … (?P<v>pass|fail) (?P<wall>[\d.]+)s$")
+
+
+def models_by_alias() -> dict:
+    f = ROOT / "models.toml"
+    if not f.exists():
+        return {}
+    return {m["alias"]: m for m in tomllib.loads(f.read_text()).get("models", [])}
+
+
+def harness_from_label(name: str) -> str:
+    """Обрезанный прогон без config: харнесс — префикс метки (`<ts>-qwc-…`), как у шимов."""
+    label = re.sub(r"^\d{8}-\d{6}-", "", name)
+    head = label.split("-", 1)[0]
+    return head if head in HARNESSES else "mark2"
+
+
+def load_progress(d: Path, matrix: dict) -> dict | None:
+    """Прерванный прогон: results.json нет, вердикты и тайминги — только в progress.log."""
+    p = d / "progress.log"
+    if not p.exists():
+        return None
+    rows = [m.groupdict() for m in map(PROGRESS_LINE.match, p.read_text().splitlines()) if m]
+    if not rows:
+        return None
+    ts = re.match(r"\d{8}-\d{6}", d.name)
+    started = ""
+    if ts:
+        local = datetime.strptime(ts[0], "%Y%m%d-%H%M%S").replace(tzinfo=timezone(timedelta(hours=3)))
+        started = local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    models = []
+    for alias in dict.fromkeys(r["alias"] for r in rows):
+        m = matrix.get(alias, {})
+        models.append({"alias": alias, "model": m.get("model", ""), "base_url": m.get("base_url", ""),
+                       "timeout_multiplier": m.get("timeout_multiplier")})
+    runs = [{"model": r["alias"], "task": r["task"], "repeat": int(r["rep"]),
+             "pass": r["v"] == "pass", "wall_time_seconds": float(r["wall"])} for r in rows]
+    return {"started_at": started, "label": re.sub(r"^\d{8}-\d{6}-", "", d.name) + " (обрезан: progress.log)",
+            "partial": True, "config": {"mark2": f"mark2-{harness_from_label(d.name)}-shim.sh", "models": models},
+            "runs": runs}
+
+
 def load_runs() -> tuple[list[dict], list[dict]]:
     runs, records = [], []
+    matrix = models_by_alias()
     for d in sorted(RESULTS.iterdir()):
         if not d.is_dir():
             continue
         p = d / "results.json"
         if not p.exists():
             p = d / "checkpoint.json"
-        if not p.exists():
-            continue
-        try:
-            data = json.loads(p.read_text())
-        except Exception:
-            continue
+        if p.exists():
+            try:
+                data = json.loads(p.read_text())
+            except Exception:
+                continue
+        else:
+            data = load_progress(d, matrix)
+            if data is None:
+                continue
         res = data.get("results", data)
         rr = res.get("runs", [])
         if not rr:
             continue
         cfg = res.get("config", data.get("config", {})) or {}
+        h_id = harness(cfg.get("mark2") or "")
         models = []
         for m in cfg.get("models", []):
             hw = hardware(m.get("base_url", ""), m.get("model", ""))
             models.append({
-                "alias": m.get("alias"), "model": m.get("model"),
+                "alias": row_key(m.get("alias"), h_id), "model_alias": m.get("alias"),
+                "model": m.get("model"),
                 "base_url": LAN_HOST.sub("<хост скрыт>", m.get("base_url") or ""),
                 "multiplier": m.get("timeout_multiplier"),
                 "hw": hw,
@@ -126,11 +195,12 @@ def load_runs() -> tuple[list[dict], list[dict]]:
         npass = sum(1 for r in rr if r.get("pass"))
         runs.append({
             "id": d.name, "label": label, "started": started, "finished": finished,
+            "harness": h_id, "partial": bool(res.get("partial")),
             "models": models, "total": len(rr), "pass": npass,
             "tasks": sorted({r.get("task") for r in rr}),
         })
-        hw_by_alias = {m["alias"]: m["hw"] for m in models}
-        mid_by_alias = {m["alias"]: m["model"] for m in models}
+        hw_by_alias = {m["model_alias"]: m["hw"] for m in models}
+        mid_by_alias = {m["model_alias"]: m["model"] for m in models}
         for r in rr:
             alias = r.get("model")
             sess = r.get("session") or {}
@@ -140,7 +210,7 @@ def load_runs() -> tuple[list[dict], list[dict]]:
             vstderr = LAN_HOST.sub("<хост скрыт>", (ver.get("stderr") or "")[:400])
             vstdout = LAN_HOST.sub("<хост скрыт>", (ver.get("stdout") or "")[:200])
             records.append({
-                "run": d.name, "alias": alias,
+                "run": d.name, "alias": row_key(alias, h_id), "model_alias": alias, "harness": h_id,
                 "model_id": r.get("model_id") or mid_by_alias.get(alias, ""),
                 "hw": hw_by_alias.get(alias, {"device": "other", "label": "?"}),
                 "task": r.get("task"), "repeat": r.get("repeat"),
@@ -168,9 +238,11 @@ def main() -> None:
 
     tasks = load_tasks()
     runs, records = load_runs()
+    harness_ids = sorted({r["harness"] for r in runs}, key=lambda h: (h != "mark2", h))
     data = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tasks": tasks, "runs": runs, "records": scrub(records),
+        "harnesses": [{"id": h, "label": HARNESSES.get(h, h)} for h in harness_ids],
     }
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     template = (VIEWER / "template.html").read_text()

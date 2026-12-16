@@ -30,6 +30,7 @@ if command -v node >/dev/null; then
 else
     unavailable "viewer tests require node"
 fi
+run python3 bench/viewer/test_generate.py
 
 # Avoid triggering a network bootstrap from the offline verifier.
 venv=bench/uitest/.venv

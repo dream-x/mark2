@@ -52,6 +52,8 @@
   .badge.cloud{background:#f3e8ff;color:#6b21a8;border-color:#e9d5ff}
   .badge.strata{background:#fef3c7;color:#92400e;border-color:#fde68a}
   .badge.other{background:#f3f4f6;color:var(--muted)}
+  .badge.h{background:#fff;color:var(--ink);border-color:#cbd5e1;font-weight:600}
+  .badge.h.mark2{background:#111827;color:#fff;border-color:#111827}
   .rate{font-weight:700}
   .rate.good{color:var(--pass)} .rate.bad{color:var(--fail)} .rate.mid{color:#92400e}
   .bars{display:flex;flex-direction:column;gap:5px}
@@ -120,6 +122,9 @@
       <label>Прогон
         <select id="runSel" disabled></select>
       </label>
+      <label>Харнесс
+        <select id="harnessSel"></select>
+      </label>
       <label>Ячейки матрицы
         <select id="metric">
           <option value="pass">вердикт</option>
@@ -136,7 +141,7 @@
     </div>
     <div class="chips" id="chips"></div>
     <div class="tagbar" id="tagbar"></div>
-    <p class="hint" style="margin-top:8px">Клик по чипу — выделить/снять модель. Клик по ячейке матрицы — детали проверки (verify, stop_reason, ошибки тулов).
+    <p class="hint" style="margin-top:8px">Строка — пара «харнесс × модель»: одна и та же модель в mark2 и в чужом харнессе (Qwen Code, omp, dsh) — разные строки, у чужих к алиасу добавлено <code>@харнесс</code>. Клик по чипу — выделить/снять строку. Клик по ячейке матрицы — детали проверки (verify, stop_reason, ошибки тулов).
     Режимы: «все прогоны» — агрегат по всей истории модели (надёжный pass rate); «последний прогон» — срез последнего запуска (может быть smoke на 1–4 задачи); «конкретный прогон» — одна матрица целиком.
     «поделиться» копирует ссылку с текущими фильтрами в адресной строке — при открытии ссылки выборка восстановится.</p>
   </section>
@@ -189,6 +194,9 @@
 <script>
 const DATA = __DATA__;
 const TASKS = DATA.tasks, RUNS = DATA.runs, RECS = DATA.records;
+const HARNESSES = DATA.harnesses || [{id:'mark2',label:'mark2'}];
+const harnessLabel = Object.fromEntries(HARNESSES.map(h=>[h.id,h.label]));
+const hBadge = h => `<span class="badge h ${esc(h||'mark2')}">${esc(harnessLabel[h]||h||'mark2')}</span>`;
 const taskById = Object.fromEntries(TASKS.map(t=>[t.id,t]));
 const runById = Object.fromEntries(RUNS.map(r=>[r.id,r]));
 const aliases = [...new Set(RECS.map(r=>r.alias))].filter(Boolean).sort();
@@ -196,9 +204,11 @@ const hwByAlias = {};
 for (const r of RECS) if (r.hw && !hwByAlias[r.alias]) hwByAlias[r.alias] = r.hw;
 const modelIdByAlias = {};
 for (const r of RECS) if (r.model_id && !modelIdByAlias[r.alias]) modelIdByAlias[r.alias] = r.model_id;
+const harnessByAlias = {};
+for (const r of RECS) if (!harnessByAlias[r.alias]) harnessByAlias[r.alias] = r.harness||'mark2';
 
 const state = {
-  mode:'all', runId:null, selected:new Set(aliases), tag:null,
+  mode:'all', runId:null, selected:new Set(aliases), tag:null, harness:null,
   metric:'pass', search:'', sort:{key:'passRate',dir:-1}, detail:null
 };
 
@@ -228,6 +238,7 @@ function activeRecords(){
   else { const best=latestRunPerAlias();
     recs = RECS.filter(r=>best[r.alias] && r.run===best[r.alias].id); }
   if(state.tag) recs = recs.filter(r=>(taskById[r.task]?.tags||[]).includes(state.tag));
+  if(state.harness) recs = recs.filter(r=>(r.harness||'mark2')===state.harness);
   if(state.search){ const q=state.search.toLowerCase();
     recs = recs.filter(r=>r.alias.toLowerCase().includes(q)||(r.model_id||'').toLowerCase().includes(q)); }
   return recs.filter(r=>state.selected.has(r.alias));
@@ -241,7 +252,8 @@ function aggregate(recs){
     const tools=rs.reduce((s,r)=>s+(r.tools||0),0);
     const terr=rs.reduce((s,r)=>s+(r.tool_errors||0),0);
     return {
-      alias, model_id:rs[0].model_id, hw:rs[0].hw||hwByAlias[alias]||{device:'other',label:'?'},
+      alias, model_id:rs[0].model_id, harness:rs[0].harness||'mark2',
+      hw:rs[0].hw||hwByAlias[alias]||{device:'other',label:'?'},
       n:rs.length, pass, passRate:pct(pass,rs.length),
       medWall:median(walls), medIn:median(rs.map(r=>r.tin).filter(v=>v!=null)),
       medOut:median(rs.map(r=>r.tout).filter(v=>v!=null)),
@@ -266,8 +278,8 @@ function renderSubtitle(){
   const best=[...agg].sort((a,b)=>b.passRate-a.passRate||b.n-a.n)[0];
   const totalPass=recs.filter(r=>r.pass).length;
   document.getElementById('subtitle').textContent =
-    `${RUNS.length} прогонов · ${aliases.length} моделей · ${RECS.length} повторов в базе; `+
-    `в выборке: ${agg.length} моделей, ${recs.length} повторов, pass ${pct(totalPass,recs.length)}%`+
+    `${RUNS.length} прогонов · ${HARNESSES.length} харнессов · ${aliases.length} строк харнесс×модель · ${RECS.length} повторов в базе; `+
+    `в выборке: ${agg.length} строк, ${recs.length} повторов, pass ${pct(totalPass,recs.length)}%`+
     (best?` · лидер: ${best.alias} (${best.passRate}%, ${best.pass}/${best.n})`:'');
 }
 function renderChips(){
@@ -275,10 +287,12 @@ function renderChips(){
   const q=state.search.toLowerCase();
   for(const a of aliases){
     if(q && !a.toLowerCase().includes(q) && !(modelIdByAlias[a]||'').toLowerCase().includes(q)) continue;
+    if(state.harness && harnessByAlias[a]!==state.harness) continue;
     const hw=hwByAlias[a]||{device:'other',label:'?'};
     const c=document.createElement('span');
     c.className='chip'+(state.selected.has(a)?' on':'');
-    c.innerHTML=`<i class="dot" style="background:${dotColor(hw.device)}"></i>${esc(a)} <span class="hw">${esc(hw.label)}</span>`;
+    const h=harnessByAlias[a];
+    c.innerHTML=`<i class="dot" style="background:${dotColor(hw.device)}"></i>${esc(a)} <span class="hw">${esc(hw.label)}</span>${h&&h!=='mark2'?' '+hBadge(h):''}`;
     c.onclick=()=>{ state.selected.has(a)?state.selected.delete(a):state.selected.add(a); renderAll(); };
     el.appendChild(c);
   }
@@ -303,7 +317,7 @@ function renderKpis(){
   const tools=recs.reduce((s,r)=>s+(r.tools||0),0), terr=recs.reduce((s,r)=>s+(r.tool_errors||0),0);
   const to=recs.filter(r=>r.timed_out).length;
   const cards=[
-    [agg.length,'моделей в выборке'],[recs.length,'повторов'],
+    [agg.length,'строк в выборке'],[recs.length,'повторов'],
     [pct(pass,recs.length)+'%','pass rate'],[fmtS(median(walls)),'медиана времени'],
     [pct(terr,tools)+'%','ошибки тулов ('+terr+'/'+tools+')'],[to,'таймаутов']
   ];
@@ -311,7 +325,7 @@ function renderKpis(){
     `<div class="kpi"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join('');
 }
 const CMP_COLS=[
-  ['alias','модель',0],['hw','железо',0],['model_id','model id',0],['runs','прог.',1],
+  ['alias','модель',0],['harness','харнесс',0],['hw','железо',0],['model_id','model id',0],['runs','прог.',1],
   ['n','повт.',1],['passRate','pass %',1],['medWall','медиана',1],
   ['medIn','tok in',1],['medOut','tok out',1],['tools','тулзы',1],['terr','ош. тулов',1],
   ['terrRate','ош. %',1],['coerced','coerced',1],['churn','churn',1],['loop','loop',1],
@@ -330,6 +344,7 @@ function renderCmp(){
       const cells=CMP_COLS.map(([k,,num])=>{
         let v=a[k];
         if(k==='hw') v=`<span class="badge ${esc(a.hw.device)}">${esc(a.hw.label)}</span>`;
+        else if(k==='harness') v=hBadge(v);
         else if(k==='passRate') v=`<span class="rate ${rateCls(v)}">${v}%</span> <span style="color:var(--muted)">${a.pass}/${a.n}</span>`;
         else if(k==='medWall') v=fmtS(v);
         else if(k==='medIn'||k==='medOut') v=fmtN(v==null?null:Math.round(v));
@@ -342,7 +357,7 @@ function renderCmp(){
     }).join('')+'</tbody>';
   t.querySelectorAll('th').forEach(th=>th.onclick=()=>{
     const k=th.dataset.k;
-    state.sort = state.sort.key===k ? {key:k,dir:-state.sort.dir} : {key:k,dir:k==='alias'||k==='hw'||k==='model_id'?1:-1};
+    state.sort = state.sort.key===k ? {key:k,dir:-state.sort.dir} : {key:k,dir:k==='alias'||k==='hw'||k==='model_id'||k==='harness'?1:-1};
     renderCmp(); renderMatrix(); renderBars(); syncUrl();
   });
 }
@@ -376,7 +391,7 @@ function renderMatrix(){
       const label=state.metric==='time'?fmtS(mw):(rs.length===1?fmtS(mw):`${rate}%`);
       return `<td class="cell ${cls}" data-a="${esc(a.alias)}" data-t="${tk.id}" title="${esc(a.alias)} × ${tk.id}: ${p}/${rs.length}, медиана ${fmtS(mw)}">${sym}<span class="t">${label}</span></td>`;
     }).join('');
-    return `<tr><td>${esc(a.alias)} <span class="badge ${esc(a.hw.device)}" style="font-size:10px">${esc(a.hw.device)}</span></td>${cells}</tr>`;
+    return `<tr><td>${esc(a.alias)} ${a.harness!=='mark2'?hBadge(a.harness)+' ':''}<span class="badge ${esc(a.hw.device)}" style="font-size:10px">${esc(a.hw.device)}</span></td>${cells}</tr>`;
   }).join('')+'</tbody>';
   t.innerHTML=head+body;
   t.querySelectorAll('td.cell[data-a]').forEach(td=>td.onclick=()=>showDetail(td.dataset.a,td.dataset.t));
@@ -418,16 +433,16 @@ function renderHardware(){
     `<div class="card"><h3><span class="badge ${esc(d)}">${esc(names[d]||d)}</span></h3>
      <p class="spec">${esc(specs[d]||g.detail||'')}</p>
      <ul>${g.models.sort((a,b)=>b.passRate-a.passRate).map(m=>
-       `<li><strong>${esc(m.alias)}</strong> — ${esc(m.model_id||'')} · <span class="rate ${rateCls(m.passRate)}">${m.passRate}%</span> (${m.pass}/${m.n})</li>`).join('')}</ul>
+       `<li><strong>${esc(m.alias)}</strong>${m.harness!=='mark2'?' '+hBadge(m.harness):''} — ${esc(m.model_id||'')} · <span class="rate ${rateCls(m.passRate)}">${m.passRate}%</span> (${m.pass}/${m.n})</li>`).join('')}</ul>
      <p class="spec" style="margin:6px 0 0">${esc(g.label)}</p></div>`).join('')||'<div class="empty">нет данных</div>';
 }
 function renderRuns(){
   const t=document.getElementById('runsTable');
   const rows=[...RUNS].sort((a,b)=>(b.started||b.id).localeCompare(a.started||a.id));
-  t.innerHTML='<thead><tr><th>прогон</th><th>метка</th><th>начат</th><th class="num">моделей</th><th class="num">задач</th><th class="num">pass</th><th></th></tr></thead><tbody>'+
+  t.innerHTML='<thead><tr><th>прогон</th><th>метка</th><th>харнесс</th><th>начат</th><th class="num">моделей</th><th class="num">задач</th><th class="num">pass</th><th></th></tr></thead><tbody>'+
     rows.map(r=>{
       const date=(r.started||'').slice(0,16).replace('T',' ');
-      return `<tr><td>${esc(r.id)}</td><td>${esc(r.label)}</td><td>${esc(date)}</td>
+      return `<tr><td>${esc(r.id)}</td><td>${esc(r.label)}</td><td>${hBadge(r.harness)}</td><td>${esc(date)}</td>
         <td class="num">${r.models.length}</td><td class="num">${r.tasks.length}</td>
         <td class="num"><span class="rate ${rateCls(pct(r.pass,r.total))}">${r.pass}/${r.total}</span></td>
         <td><button data-r="${esc(r.id)}">открыть</button></td></tr>`;
@@ -459,6 +474,7 @@ function stateToHash(){
   if(state.selected.size!==aliases.length||aliases.some(a=>!state.selected.has(a)))
     parts.push('sel='+[...state.selected].map(encodeURIComponent).join(','));
   if(state.tag) parts.push('tag='+encodeURIComponent(state.tag));
+  if(state.harness) parts.push('h='+encodeURIComponent(state.harness));
   if(state.metric!=='pass') parts.push('metric='+state.metric);
   if(state.search) parts.push('q='+encodeURIComponent(state.search));
   if(state.sort.key!=='passRate'||state.sort.dir!==-1) parts.push('sort='+state.sort.key+'.'+state.sort.dir);
@@ -481,6 +497,8 @@ function applyHash(){
   else state.selected=new Set(aliases);
   const tag=p.get('tag');
   state.tag=tag&&TASKS.some(t=>t.tags.includes(tag))?tag:null;
+  const h=p.get('h');
+  state.harness=h&&HARNESSES.some(x=>x.id===h)?h:null;
   state.metric=p.get('metric')==='time'?'time':'pass';
   state.search=p.get('q')||'';
   const sort=(p.get('sort')||'').split('.');
@@ -494,6 +512,7 @@ function restoreFromUrl(){
   document.getElementById('runSel').disabled=state.mode!=='run';
   document.getElementById('metric').value=state.metric;
   document.getElementById('search').value=state.search;
+  document.getElementById('harnessSel').value=state.harness||'';
   renderRunSel();
 }
 window.addEventListener('hashchange',()=>{restoreFromUrl();renderAll();});
@@ -515,6 +534,9 @@ document.getElementById('runSel').onchange=e=>{
   renderAll();
 };
 document.getElementById('metric').onchange=e=>{state.metric=e.target.value;renderMatrix();syncUrl();};
+document.getElementById('harnessSel').innerHTML='<option value="">все</option>'+
+  HARNESSES.map(h=>`<option value="${esc(h.id)}">${esc(h.label)}</option>`).join('');
+document.getElementById('harnessSel').onchange=e=>{state.harness=e.target.value||null;renderAll();};
 document.getElementById('search').oninput=e=>{state.search=e.target.value;renderChips();renderAll();};
 document.getElementById('selAll').onclick=()=>{state.selected=new Set(aliases);renderAll();};
 document.getElementById('selNone').onclick=()=>{state.selected=new Set();renderAll();};
